@@ -1,0 +1,294 @@
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+
+import '../../data/generated_phrase_repository.dart';
+import '../../security/phrase_generation_service.dart';
+import '../../security/secret_crypto_service.dart';
+import '../../security/secret_key_provider.dart';
+
+class PhraseGenerationPage extends StatefulWidget {
+  const PhraseGenerationPage({super.key});
+
+  @override
+  State<PhraseGenerationPage> createState() => _PhraseGenerationPageState();
+}
+
+class _PhraseGenerationPageState extends State<PhraseGenerationPage> {
+  late final GeneratedPhraseRepository _repository;
+  late final PhraseGenerationService _service;
+  int _wordCount = 12;
+  int _progress = 0;
+  bool _running = false;
+  bool _pauseRequested = false;
+  String _status = 'آماده';
+  List<GeneratedBatch> _batches = [];
+  final Set<String> _revealed = {};
+
+  @override
+  void initState() {
+    super.initState();
+    _repository = GeneratedPhraseRepository(
+      crypto: SecretCryptoService(AndroidSecretKeyProvider()),
+    );
+    _service = PhraseGenerationService(_repository);
+    _refresh();
+  }
+
+  Future<void> _refresh() async {
+    final batches = await _repository.listBatches();
+    final active = await _repository.getActiveBatch();
+    if (!mounted) return;
+    setState(() {
+      _batches = batches;
+      if (!_running && active != null) {
+        _progress = active.completedCount;
+        _wordCount = active.wordCount;
+        _status = 'دسته ناتمام؛ آماده ادامه';
+      } else if (!_running && active == null && batches.isEmpty) {
+        _progress = 0;
+      }
+    });
+  }
+
+  Future<void> _start() async {
+    if (_running) return;
+    setState(() {
+      _running = true;
+      _pauseRequested = false;
+      _status = 'در حال تولید محلی';
+    });
+    try {
+      final result = await _service.generateOrResumeBatch(
+        wordCount: _wordCount,
+        shouldPause: () => _pauseRequested,
+        onProgress: (done, total) {
+          if (mounted) setState(() => _progress = done);
+        },
+      );
+      if (!mounted) return;
+      setState(() => _status = result.paused ? 'متوقف‌شده؛ قابل ادامه' : 'تکمیل شد');
+    } catch (error) {
+      if (mounted) setState(() => _status = 'خطا: $error');
+    } finally {
+      if (mounted) {
+        setState(() => _running = false);
+        await _refresh();
+      }
+    }
+  }
+
+  Future<void> _openBatch(GeneratedBatch batch) async {
+    final rows = await _repository.listEncryptedRecords(batch.id);
+    if (!mounted) return;
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      showDragHandle: true,
+      builder: (context) => SafeArea(
+        child: SizedBox(
+          height: MediaQuery.of(context).size.height * 0.78,
+          child: ListView(
+            padding: const EdgeInsets.all(16),
+            children: [
+              Text('دسته ${batch.batchNumber} — ${batch.wordCount} کلمه',
+                  style: Theme.of(context).textTheme.titleLarge),
+              const SizedBox(height: 12),
+              for (var i = 0; i < rows.length; i++)
+                _PhraseRow(
+                  index: i + 1,
+                  row: rows[i],
+                  repository: _repository,
+                  initiallyRevealed: false,
+                  onDeleted: () async {
+                    await _repository.deletePhrase(rows[i]['id'] as String);
+                    if (context.mounted) Navigator.pop(context);
+                    await _openBatch(batch);
+                    await _refresh();
+                  },
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final percent = (_progress).clamp(0, 100);
+    return ListView(
+      padding: const EdgeInsets.all(16),
+      children: [
+        Text('تولید عبارت', style: Theme.of(context).textTheme.headlineSmall),
+        const SizedBox(height: 8),
+        const Text(
+          'عبارت‌ها فقط روی دستگاه تولید و به‌صورت رمز‌شده ذخیره می‌شوند. '
+          'این بخش به استخراج آدرس یا بررسی موجودی متصل نیست.',
+        ),
+        const SizedBox(height: 18),
+        SegmentedButton<int>(
+          segments: const [
+            ButtonSegment(value: 12, label: Text('۱۲ کلمه')),
+            ButtonSegment(value: 24, label: Text('۲۴ کلمه')),
+          ],
+          selected: {_wordCount},
+          onSelectionChanged: _running ? null : (value) => setState(() => _wordCount = value.first),
+        ),
+        const SizedBox(height: 14),
+        LinearProgressIndicator(value: percent / 100),
+        const SizedBox(height: 8),
+        Text('$percent٪  ·  $percent از ۱۰۰ عبارت'),
+        Text(_status, style: Theme.of(context).textTheme.bodySmall),
+        const SizedBox(height: 12),
+        Row(
+          children: [
+            Expanded(
+              child: FilledButton.icon(
+                onPressed: _running ? null : _start,
+                icon: const Icon(Icons.play_arrow),
+                label: const Text('شروع / ادامه دسته'),
+              ),
+            ),
+            const SizedBox(width: 8),
+            OutlinedButton(
+              onPressed: _running ? () => setState(() => _pauseRequested = true) : null,
+              child: const Text('توقف'),
+            ),
+          ],
+        ),
+        const SizedBox(height: 20),
+        Text('آرشیو دسته‌ها', style: Theme.of(context).textTheme.titleMedium),
+        const SizedBox(height: 8),
+        if (_batches.isEmpty)
+          const Text('هنوز دسته‌ای ساخته نشده است.')
+        else
+          for (final batch in _batches)
+            Card(
+              child: ListTile(
+                title: Text('دسته ${batch.batchNumber}'),
+                subtitle: Text('${batch.completedCount}/100 · ${batch.wordCount} کلمه · ${batch.status}'),
+                trailing: const Icon(Icons.chevron_left),
+                onTap: () => _openBatch(batch),
+              ),
+            ),
+        const SizedBox(height: 8),
+        const Text(
+          'نکته: عبارت‌ها را روی کاغذ امن یادداشت کنید. از گرفتن اسکرین‌شات یا '
+          'ارسال آن‌ها برای دیگران خودداری کنید.',
+        ),
+      ],
+    );
+  }
+}
+
+class _PhraseRow extends StatefulWidget {
+  const _PhraseRow({
+    required this.index,
+    required this.row,
+    required this.repository,
+    required this.initiallyRevealed,
+    required this.onDeleted,
+  });
+
+  final int index;
+  final Map<String, Object?> row;
+  final GeneratedPhraseRepository repository;
+  final bool initiallyRevealed;
+  final Future<void> Function() onDeleted;
+
+  @override
+  State<_PhraseRow> createState() => _PhraseRowState();
+}
+
+class _PhraseRowState extends State<_PhraseRow> {
+  bool _revealed = false;
+  String? _phrase;
+  bool _loading = false;
+
+  Future<String> _getPhrase() async {
+    if (_phrase != null) return _phrase!;
+    setState(() => _loading = true);
+    try {
+      _phrase = await widget.repository.revealPhrase(
+        widget.row['encrypted_phrase'] as String,
+      );
+      return _phrase!;
+    } finally {
+      if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  Future<void> _toggleReveal() async {
+    if (_revealed) {
+      setState(() {
+        _revealed = false;
+        _phrase = null;
+      });
+      return;
+    }
+    await _getPhrase();
+    if (mounted) setState(() => _revealed = true);
+  }
+
+  @override
+  void dispose() {
+    _phrase = null;
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => Card(
+    child: Padding(
+      padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 10),
+      child: Row(
+        textDirection: TextDirection.ltr,
+        children: [
+          IconButton(
+            tooltip: 'کپی عبارت',
+            color: Colors.green,
+            onPressed: () async {
+              final phrase = await _getPhrase();
+              await Clipboard.setData(ClipboardData(text: phrase));
+              if (mounted) ScaffoldMessenger.of(context).showSnackBar(
+                const SnackBar(content: Text('عبارت کپی شد؛ مراقب محتوای کلیپ‌بورد باشید.')),
+              );
+            },
+            icon: const Icon(Icons.copy),
+          ),
+          Expanded(
+            child: Text(
+              _revealed ? (_phrase ?? '...') : '••••••••••••',
+              textAlign: TextAlign.center,
+              maxLines: 3,
+            ),
+          ),
+          IconButton(
+            tooltip: _revealed ? 'مخفی‌کردن' : 'نمایش',
+            onPressed: _loading ? null : _toggleReveal,
+            icon: Icon(_revealed ? Icons.visibility_off : Icons.visibility),
+          ),
+          IconButton(
+            tooltip: 'حذف',
+            color: Colors.red,
+            onPressed: () async {
+              final confirmed = await showDialog<bool>(
+                context: context,
+                builder: (dialogContext) => AlertDialog(
+                  title: const Text('حذف عبارت؟'),
+                  content: const Text('عبارت از فهرست حذف می‌شود، اما اثرانگشت غیرقابل‌بازگشت آن برای جلوگیری از تولید مجدد باقی می‌ماند.'),
+                  actions: [
+                    TextButton(onPressed: () => Navigator.pop(dialogContext, false), child: const Text('انصراف')),
+                    FilledButton(onPressed: () => Navigator.pop(dialogContext, true), child: const Text('حذف')),
+                  ],
+                ),
+              );
+              if (confirmed == true) await widget.onDeleted();
+            },
+            icon: const Icon(Icons.delete_outline),
+          ),
+          Text('${widget.index}'),
+        ],
+      ),
+    ),
+  );
+}
