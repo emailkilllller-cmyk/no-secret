@@ -22,7 +22,6 @@ class _PhraseGenerationPageState extends State<PhraseGenerationPage> {
   bool _pauseRequested = false;
   String _status = 'آماده';
   List<GeneratedBatch> _batches = [];
-  final Set<String> _revealed = {};
 
   @override
   void initState() {
@@ -40,12 +39,20 @@ class _PhraseGenerationPageState extends State<PhraseGenerationPage> {
     if (!mounted) return;
     setState(() {
       _batches = batches;
-      if (!_running && active != null) {
-        _progress = active.completedCount;
-        _wordCount = active.wordCount;
-        _status = 'دسته ناتمام؛ آماده ادامه';
-      } else if (!_running && active == null && batches.isEmpty) {
-        _progress = 0;
+      if (!_running) {
+        // Prefer the active batch; otherwise restore the most recent batch.
+        // This keeps progress stable when the user leaves and reopens this page.
+        final current = active ?? (batches.isNotEmpty ? batches.first : null);
+        if (current == null) {
+          _progress = 0;
+          _status = 'آماده';
+        } else {
+          _progress = current.status == 'completed' ? 100 : current.completedCount;
+          _wordCount = current.wordCount;
+          _status = current.status == 'completed'
+              ? 'آخرین دسته تکمیل شده'
+              : 'دسته ناتمام؛ آماده ادامه';
+        }
       }
     });
   }
@@ -98,7 +105,6 @@ class _PhraseGenerationPageState extends State<PhraseGenerationPage> {
                   index: i + 1,
                   row: rows[i],
                   repository: _repository,
-                  initiallyRevealed: false,
                   onDeleted: () async {
                     await _repository.deletePhrase(rows[i]['id'] as String);
                     if (context.mounted) Navigator.pop(context);
@@ -186,14 +192,12 @@ class _PhraseRow extends StatefulWidget {
     required this.index,
     required this.row,
     required this.repository,
-    required this.initiallyRevealed,
     required this.onDeleted,
   });
 
   final int index;
   final Map<String, Object?> row;
   final GeneratedPhraseRepository repository;
-  final bool initiallyRevealed;
   final Future<void> Function() onDeleted;
 
   @override
@@ -209,10 +213,12 @@ class _PhraseRowState extends State<_PhraseRow> {
     if (_phrase != null) return _phrase!;
     setState(() => _loading = true);
     try {
-      _phrase = await widget.repository.revealPhrase(
+      final phrase = await widget.repository.revealPhrase(
         widget.row['encrypted_phrase'] as String,
       );
-      return _phrase!;
+      if (!mounted) return phrase;
+      _phrase = phrase;
+      return phrase;
     } finally {
       if (mounted) setState(() => _loading = false);
     }
@@ -247,11 +253,22 @@ class _PhraseRowState extends State<_PhraseRow> {
             tooltip: 'کپی عبارت',
             color: Colors.green,
             onPressed: () async {
-              final phrase = await _getPhrase();
-              await Clipboard.setData(ClipboardData(text: phrase));
-              if (mounted) ScaffoldMessenger.of(context).showSnackBar(
-                const SnackBar(content: Text('عبارت کپی شد؛ مراقب محتوای کلیپ‌بورد باشید.')),
-              );
+              try {
+                final phrase = await _getPhrase();
+                if (!mounted) return;
+                await Clipboard.setData(ClipboardData(text: phrase));
+                if (mounted) {
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    const SnackBar(content: Text('عبارت کپی شد؛ مراقب محتوای کلیپ‌بورد باشید.')),
+                  );
+                }
+              } finally {
+                // Copying must not leave an additional cached plaintext copy
+                // when the phrase is not intentionally visible on screen.
+                if (mounted && !_revealed) {
+                  setState(() => _phrase = null);
+                }
+              }
             },
             icon: const Icon(Icons.copy),
           ),
