@@ -5,12 +5,18 @@ workflows:
     instance_type: linux_x2
     environment:
       flutter: stable
+      android_signing:
+        - no_secret_release
     scripts:
+      - name: Generate Android host and apply security/signing configuration
+        script: bash tool/prepare_android_host.sh
       - name: Get dependencies
         script: flutter pub get
       - name: Analyze project
         script: flutter analyze
-      - name: Build APK
+      - name: Run unit tests
+        script: flutter test
+      - name: Build signed release APK
         script: flutter build apk --release
     artifacts:
       - build/app/outputs/flutter-apk/*.apk

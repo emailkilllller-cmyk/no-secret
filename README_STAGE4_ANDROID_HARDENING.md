@@ -62,3 +62,10 @@ been run. This stage is not production-approved until those checks pass.
   database file itself is not SQLCipher-encrypted.
 - Clipboard content remains available to the OS after an explicit copy action.
   Do not copy phrases on shared devices.
+
+
+## Stage 4.3 build preparation
+The Codemagic workflow now generates the missing Flutter Android host in the CI
+build workspace, restores this security overlay, and configures the release
+signing identity. See `README_STAGE4_3_ANDROID_BUILD.md`. The first CI build is
+still required to validate the generated Flutter/Gradle integration.
