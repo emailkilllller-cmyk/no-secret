@@ -1,7 +1,7 @@
 import 'dart:async';
 
-import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../data/generated_phrase_repository.dart';
 import '../../security/phrase_generation_service.dart';
@@ -21,7 +21,8 @@ class _PhraseGenerationPageState extends State<PhraseGenerationPage> {
   int _wordCount = 12;
   int _progress = 0;
   bool _running = false;
-  bool _pauseRequested = false;
+  bool _hasUnfinishedBatch = false;
+  StreamSubscription<bool>? _generationSubscription;
   String _status = 'آماده';
   List<GeneratedBatch> _batches = [];
 
@@ -32,7 +33,23 @@ class _PhraseGenerationPageState extends State<PhraseGenerationPage> {
       crypto: SecretCryptoService(AndroidSecretKeyProvider()),
     );
     _service = PhraseGenerationService(_repository);
+    _running = PhraseGenerationService.isRunning;
+    _generationSubscription = PhraseGenerationService.stateChanges.listen(
+      (running) {
+        if (!mounted) return;
+        setState(() => _running = running);
+        if (!running) unawaited(_refresh());
+      },
+    );
     unawaited(_refresh());
+  }
+
+  @override
+  void dispose() {
+    PhraseGenerationService.requestPause();
+    final subscription = _generationSubscription;
+    if (subscription != null) unawaited(subscription.cancel());
+    super.dispose();
   }
 
   Future<void> _refresh() async {
@@ -41,6 +58,7 @@ class _PhraseGenerationPageState extends State<PhraseGenerationPage> {
     if (!mounted) return;
     setState(() {
       _batches = batches;
+      _hasUnfinishedBatch = active != null;
       if (!_running) {
         // Prefer the active batch; otherwise restore the most recent batch.
         // This keeps progress stable when the user leaves and reopens this page.
@@ -61,15 +79,15 @@ class _PhraseGenerationPageState extends State<PhraseGenerationPage> {
 
   Future<void> _start() async {
     if (_running) return;
+    if (PhraseGenerationService.isRunning) return;
     setState(() {
       _running = true;
-      _pauseRequested = false;
       _status = 'در حال تولید محلی';
     });
     try {
       final result = await _service.generateOrResumeBatch(
         wordCount: _wordCount,
-        shouldPause: () => _pauseRequested,
+        shouldPause: () => false,
         onProgress: (done, total) {
           if (mounted) setState(() => _progress = done);
         },
@@ -80,7 +98,7 @@ class _PhraseGenerationPageState extends State<PhraseGenerationPage> {
       if (mounted) setState(() => _status = 'خطا: $error');
     } finally {
       if (mounted) {
-        setState(() => _running = false);
+        setState(() => _running = PhraseGenerationService.isRunning);
         await _refresh();
       }
     }
@@ -121,6 +139,13 @@ class _PhraseGenerationPageState extends State<PhraseGenerationPage> {
     );
   }
 
+  String _batchStatusLabel(String status) => switch (status) {
+        'in_progress' => 'در حال تولید',
+        'interrupted' => 'متوقف‌شده',
+        'completed' => 'تکمیل‌شده',
+        _ => 'نامشخص',
+      };
+
   @override
   Widget build(BuildContext context) {
     final percent = (_progress).clamp(0, 100);
@@ -140,7 +165,9 @@ class _PhraseGenerationPageState extends State<PhraseGenerationPage> {
             ButtonSegment(value: 24, label: Text('۲۴ کلمه')),
           ],
           selected: {_wordCount},
-          onSelectionChanged: _running ? null : (value) => setState(() => _wordCount = value.first),
+          onSelectionChanged: _running || _hasUnfinishedBatch
+              ? null
+              : (value) => setState(() => _wordCount = value.first),
         ),
         const SizedBox(height: 14),
         LinearProgressIndicator(value: percent / 100),
@@ -159,7 +186,7 @@ class _PhraseGenerationPageState extends State<PhraseGenerationPage> {
             ),
             const SizedBox(width: 8),
             OutlinedButton(
-              onPressed: _running ? () => setState(() => _pauseRequested = true) : null,
+              onPressed: _running ? PhraseGenerationService.requestPause : null,
               child: const Text('توقف'),
             ),
           ],
@@ -174,9 +201,12 @@ class _PhraseGenerationPageState extends State<PhraseGenerationPage> {
             Card(
               child: ListTile(
                 title: Text('دسته ${batch.batchNumber}'),
-                subtitle: Text('${batch.completedCount}/100 · ${batch.wordCount} کلمه · ${batch.status}'),
+                subtitle: Text(
+                  '${batch.completedCount}/100 · ${batch.wordCount} کلمه · '
+                  '${_batchStatusLabel(batch.status)}',
+                ),
                 trailing: const Icon(Icons.chevron_left),
-                onTap: () => _openBatch(batch),
+                onTap: _running ? null : () => _openBatch(batch),
               ),
             ),
         const SizedBox(height: 8),
@@ -216,7 +246,9 @@ class _PhraseRowState extends State<_PhraseRow> {
     setState(() => _loading = true);
     try {
       final phrase = await widget.repository.revealPhrase(
-        widget.row['encrypted_phrase'] as String,
+        recordId: widget.row['id'] as String,
+        batchId: widget.row['batch_id'] as int,
+        encryptedEnvelope: widget.row['encrypted_phrase'] as String,
       );
       if (!mounted) return phrase;
       _phrase = phrase;
@@ -259,11 +291,10 @@ class _PhraseRowState extends State<_PhraseRow> {
                 final phrase = await _getPhrase();
                 if (!mounted) return;
                 await Clipboard.setData(ClipboardData(text: phrase));
-                if (mounted) {
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    const SnackBar(content: Text('عبارت کپی شد؛ مراقب محتوای کلیپ‌بورد باشید.')),
-                  );
-                }
+                if (!context.mounted) return;
+                ScaffoldMessenger.of(context).showSnackBar(
+                  const SnackBar(content: Text('عبارت کپی شد؛ مراقب محتوای کلیپ‌بورد باشید.')),
+                );
               } finally {
                 // Copying must not leave an additional cached plaintext copy
                 // when the phrase is not intentionally visible on screen.

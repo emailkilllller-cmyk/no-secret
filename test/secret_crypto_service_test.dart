@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:math';
 
+import 'package:cryptography/cryptography.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:no_secret/security/secret_crypto_service.dart';
 import 'package:no_secret/security/secret_key_provider.dart';
@@ -63,6 +64,48 @@ void main() {
     keyProvider.loseEncryptionKeyForTest();
     expect(() => crypto.decryptText(encrypted), throwsA(isA<StateError>()));
     expect(await keyProvider.hasEncryptionKey(), isFalse);
+  });
+
+
+  test('v2 envelope authenticates its associated record context', () async {
+    const plaintext = 'context protected phrase';
+    final envelope = await crypto.encryptText(
+      plaintext,
+      associatedData: 'phrase_record|id-1|batch-1',
+    );
+    expect((jsonDecode(envelope) as Map<String, dynamic>)['v'], 2);
+    expect(
+      await crypto.decryptText(
+        envelope,
+        associatedData: 'phrase_record|id-1|batch-1',
+      ),
+      plaintext,
+    );
+    await expectLater(
+      crypto.decryptText(
+        envelope,
+        associatedData: 'phrase_record|other-id|batch-1',
+      ),
+      throwsA(anything),
+    );
+  });
+
+  test('legacy v1 AES-GCM envelopes remain readable after the v2 upgrade', () async {
+    const plaintext = 'legacy encrypted record';
+    final key = await keyProvider.getOrCreateEncryptionKey();
+    final box = await AesGcm.with256bits().encrypt(
+      utf8.encode(plaintext),
+      secretKey: SecretKey(key),
+    );
+    final legacyEnvelope = jsonEncode(<String, Object>{
+      'v': 1,
+      'alg': 'A256GCM',
+      'nonce': base64Encode(box.nonce),
+      'mac': base64Encode(box.mac.bytes),
+      'ct': base64Encode(box.cipherText),
+    });
+
+    expect(await crypto.decryptText(legacyEnvelope), plaintext);
   });
 
   test('fingerprint is stable for normalized phrase whitespace', () async {

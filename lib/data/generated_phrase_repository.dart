@@ -21,6 +21,8 @@ class GeneratedBatch {
   final int completedCount;
 }
 
+enum PhraseInsertResult { inserted, duplicate, batchFull }
+
 class GeneratedPhraseRecord {
   const GeneratedPhraseRecord({
     required this.id,
@@ -49,7 +51,9 @@ class GeneratedPhraseRepository {
   final SecretCryptoService _crypto;
   final NoSecretDatabase _database;
 
-  Future<GeneratedBatch> getOrCreateActiveBatch({required int wordCount}) async {
+  Future<GeneratedBatch> getOrCreateActiveBatch({
+    required int wordCount,
+  }) async {
     if (wordCount != 12 && wordCount != 24) {
       throw ArgumentError.value(wordCount, 'wordCount');
     }
@@ -69,6 +73,32 @@ class GeneratedPhraseRepository {
           );
         }
         return _batchFromRow(txn, row);
+      }
+
+      // Resume interrupted legacy batches before creating a new batch.
+      final interrupted = await txn.query(
+        'generated_batches',
+        where: "status = 'interrupted'",
+        orderBy: 'batch_number ASC',
+        limit: 1,
+      );
+      if (interrupted.isNotEmpty) {
+        final row = interrupted.single;
+        if (row['word_count'] != wordCount) {
+          throw StateError(
+            'An interrupted batch exists with ${row['word_count']} words. Resume it first.',
+          );
+        }
+        final updated = await txn.update(
+          'generated_batches',
+          {'status': 'in_progress'},
+          where: "id = ? AND status = 'interrupted'",
+          whereArgs: [row['id']],
+        );
+        if (updated != 1) {
+          throw StateError('The interrupted batch could not be resumed safely.');
+        }
+        return _batchFromRow(txn, {...row, 'status': 'in_progress'});
       }
 
       final maxRows = await txn.rawQuery(
@@ -93,7 +123,7 @@ class GeneratedPhraseRepository {
     });
   }
 
-  Future<bool> addPhraseIfUnique({
+  Future<PhraseInsertResult> addPhraseIfUnique({
     required int batchId,
     required String phrase,
   }) async {
@@ -125,17 +155,43 @@ class GeneratedPhraseRepository {
         'Generation is blocked to avoid replacing the original key.',
       );
     }
+
     final fingerprint = await _crypto.fingerprintPhrase(phrase);
-    final encrypted = await _crypto.encryptText(phrase);
+    final recordId = '${batchId}_$fingerprint';
+    final encrypted = await _crypto.encryptText(
+      phrase,
+      associatedData: _phraseAssociatedData(recordId, batchId),
+    );
+
     return db.transaction((txn) async {
-      final existing = await txn.query(
-        'generated_phrase_fingerprints',
-        columns: ['fingerprint'],
-        where: 'fingerprint = ?',
-        whereArgs: [fingerprint],
+      final batches = await txn.query(
+        'generated_batches',
+        columns: ['status'],
+        where: 'id = ?',
+        whereArgs: [batchId],
         limit: 1,
       );
-      if (existing.isNotEmpty) return false;
+      if (batches.isEmpty || batches.single['status'] != 'in_progress') {
+        throw StateError('Phrases can only be added to an active batch.');
+      }
+
+      final countRows = await txn.rawQuery(
+        'SELECT COUNT(*) AS count FROM generated_phrase_records WHERE batch_id = ?',
+        [batchId],
+      );
+      if ((Sqflite.firstIntValue(countRows) ?? 0) >= 100) {
+        return PhraseInsertResult.batchFull;
+      }
+
+      final existing = await txn.rawQuery('''
+        SELECT fingerprint FROM generated_phrase_fingerprints
+        WHERE fingerprint = ?
+        UNION ALL
+        SELECT fingerprint FROM generated_phrase_records
+        WHERE fingerprint = ?
+        LIMIT 1
+      ''', [fingerprint, fingerprint]);
+      if (existing.isNotEmpty) return PhraseInsertResult.duplicate;
 
       final now = DateTime.now().toUtc().toIso8601String();
       await txn.insert('generated_phrase_fingerprints', {
@@ -143,15 +199,18 @@ class GeneratedPhraseRepository {
         'first_seen_at': now,
       });
       await txn.insert('generated_phrase_records', {
-        'id': '${batchId}_$fingerprint',
+        'id': recordId,
         'batch_id': batchId,
         'encrypted_phrase': encrypted,
         'fingerprint': fingerprint,
         'created_at': now,
       });
-      return true;
+      return PhraseInsertResult.inserted;
     });
   }
+
+  String _phraseAssociatedData(String recordId, int batchId) =>
+      'generated_phrase_records|${recordId.length}:$recordId|$batchId';
 
   Future<int> phraseCount(int batchId) async {
     final db = await _database.database;
@@ -163,32 +222,100 @@ class GeneratedPhraseRepository {
   }
 
   Future<void> completeBatch(int batchId) async {
-    final count = await phraseCount(batchId);
-    if (count != 100) {
-      throw StateError('A batch can only complete after exactly 100 phrases.');
-    }
     final db = await _database.database;
-    await db.update(
-      'generated_batches',
-      {
-        'status': 'completed',
-        'completed_at': DateTime.now().toUtc().toIso8601String(),
-      },
-      where: "id = ? AND status = 'in_progress'",
-      whereArgs: [batchId],
-    );
+    await db.transaction((txn) async {
+      final batches = await txn.query(
+        'generated_batches',
+        columns: ['status'],
+        where: 'id = ?',
+        whereArgs: [batchId],
+        limit: 1,
+      );
+      if (batches.isEmpty) throw StateError('Batch does not exist.');
+
+      final status = batches.single['status'] as String;
+      // Completion is historical: deleting a phrase later must not make a
+      // completed batch invalid or cause an idempotent completion to fail.
+      if (status == 'completed') return;
+      if (status != 'in_progress') {
+        throw StateError('Only an active batch can be completed.');
+      }
+
+      final countRows = await txn.rawQuery(
+        'SELECT COUNT(*) AS count FROM generated_phrase_records WHERE batch_id = ?',
+        [batchId],
+      );
+      final count = Sqflite.firstIntValue(countRows) ?? 0;
+      if (count != 100) {
+        throw StateError('A batch can only complete after exactly 100 phrases.');
+      }
+
+      final updated = await txn.update(
+        'generated_batches',
+        {
+          'status': 'completed',
+          'completed_at': DateTime.now().toUtc().toIso8601String(),
+        },
+        where: "id = ? AND status = 'in_progress'",
+        whereArgs: [batchId],
+      );
+      if (updated != 1) {
+        throw StateError('Batch completion lost its active status.');
+      }
+    });
+  }
+
+  Future<void> interruptBatch(int batchId) async {
+    final db = await _database.database;
+    await db.transaction((txn) async {
+      final rows = await txn.query(
+        'generated_batches',
+        columns: ['status'],
+        where: 'id = ?',
+        whereArgs: [batchId],
+        limit: 1,
+      );
+      if (rows.isEmpty) throw StateError('Batch does not exist.');
+      final status = rows.single['status'] as String;
+      if (status == 'interrupted') return;
+      if (status != 'in_progress') {
+        throw StateError('Only an active batch can be interrupted.');
+      }
+      final updated = await txn.update(
+        'generated_batches',
+        {'status': 'interrupted'},
+        where: "id = ? AND status = 'in_progress'",
+        whereArgs: [batchId],
+      );
+      if (updated != 1) {
+        throw StateError('Batch interruption lost its active status.');
+      }
+    });
   }
 
   Future<GeneratedBatch?> getActiveBatch() async {
     final db = await _database.database;
-    final rows = await db.query(
+    final activeRows = await db.query(
       'generated_batches',
       where: "status = 'in_progress'",
       orderBy: 'batch_number ASC',
       limit: 1,
     );
-    if (rows.isEmpty) return null;
-    return _batchFromRow(db, rows.single);
+    if (activeRows.isNotEmpty) {
+      return _batchFromRow(db, activeRows.single);
+    }
+
+    // An interrupted batch can exist after an app/process interruption or a
+    // schema migration. Surface the oldest one so the UI can offer resume
+    // instead of hiding its progress behind a newer completed batch.
+    final interruptedRows = await db.query(
+      'generated_batches',
+      where: "status = 'interrupted'",
+      orderBy: 'batch_number ASC',
+      limit: 1,
+    );
+    if (interruptedRows.isEmpty) return null;
+    return _batchFromRow(db, interruptedRows.single);
   }
 
   Future<List<GeneratedBatch>> listBatches() async {
@@ -214,20 +341,27 @@ class GeneratedPhraseRepository {
     final db = await _database.database;
     return db.query(
       'generated_phrase_records',
-      columns: ['id', 'encrypted_phrase', 'created_at'],
+      columns: ['id', 'batch_id', 'encrypted_phrase', 'created_at'],
       where: 'batch_id = ?',
       whereArgs: [batchId],
       orderBy: 'created_at ASC',
     );
   }
 
-  Future<String> revealPhrase(String encryptedEnvelope) async {
+  Future<String> revealPhrase({
+    required String recordId,
+    required int batchId,
+    required String encryptedEnvelope,
+  }) async {
     if (!await _crypto.hasEncryptionKey()) {
       throw StateError(
         'Encryption key is unavailable. No replacement key was generated.',
       );
     }
-    return _crypto.decryptText(encryptedEnvelope);
+    return _crypto.decryptText(
+      encryptedEnvelope,
+      associatedData: _phraseAssociatedData(recordId, batchId),
+    );
   }
 
   Future<void> deletePhrase(String recordId) async {

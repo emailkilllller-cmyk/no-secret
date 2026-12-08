@@ -51,7 +51,10 @@ class SecretRepository {
         'Refusing to create a replacement key.',
       );
     }
-    final encrypted = await _crypto.encryptText(phrase);
+    final encrypted = await _crypto.encryptText(
+      phrase,
+      associatedData: _walletSecretAssociatedData(recordId, walletId),
+    );
     await db.insert(
       'wallet_secret_records',
       {
@@ -68,14 +71,25 @@ class SecretRepository {
     final db = await _database.database;
     final rows = await db.query(
       'wallet_secret_records',
-      columns: ['encrypted_payload'],
+      columns: ['encrypted_payload', 'wallet_id'],
       where: 'id = ?',
       whereArgs: [recordId],
       limit: 1,
     );
     if (rows.isEmpty) return null;
-    return _crypto.decryptText(rows.single['encrypted_payload'] as String);
+    final row = rows.single;
+    return _crypto.decryptText(
+      row['encrypted_payload'] as String,
+      associatedData: _walletSecretAssociatedData(
+        recordId,
+        row['wallet_id'] as String,
+      ),
+    );
   }
+
+  String _walletSecretAssociatedData(String recordId, String walletId) =>
+      'wallet_secret_records|${recordId.length}:$recordId|'
+      '${walletId.length}:$walletId';
 
   Future<void> deleteWalletSecret(String recordId) async {
     final db = await _database.database;
