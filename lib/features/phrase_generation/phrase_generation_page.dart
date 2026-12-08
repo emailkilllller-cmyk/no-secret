@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -30,7 +32,7 @@ class _PhraseGenerationPageState extends State<PhraseGenerationPage> {
       crypto: SecretCryptoService(AndroidSecretKeyProvider()),
     );
     _service = PhraseGenerationService(_repository);
-    _refresh();
+    unawaited(_refresh());
   }
 
   Future<void> _refresh() async {
