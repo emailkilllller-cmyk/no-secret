@@ -42,11 +42,19 @@ class GeneratedPhraseRecord {
 /// Stores generated phrases only as AES-GCM envelopes. Fingerprints are
 /// persistent tombstones and remain after a phrase is deleted from the UI.
 class GeneratedPhraseRepository {
-  GeneratedPhraseRepository({
+  factory GeneratedPhraseRepository({
     required SecretCryptoService crypto,
     NoSecretDatabase? database,
-  })  : _crypto = crypto,
-        _database = database ?? NoSecretDatabase.instance;
+  }) =>
+      GeneratedPhraseRepository._(
+        crypto: crypto,
+        database: database ?? NoSecretDatabase.instance,
+      );
+
+  GeneratedPhraseRepository._({
+    required this._crypto,
+    required this._database,
+  });
 
   final SecretCryptoService _crypto;
   final NoSecretDatabase _database;

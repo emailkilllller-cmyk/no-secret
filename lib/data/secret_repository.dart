@@ -6,11 +6,19 @@ import 'no_secret_database.dart';
 /// Persists wallet recovery phrases only in encrypted form.
 /// Temporary-processing wallets must not call this repository.
 class SecretRepository {
-  SecretRepository({
+  factory SecretRepository({
     required SecretCryptoService crypto,
     NoSecretDatabase? database,
-  })  : _crypto = crypto,
-        _database = database ?? NoSecretDatabase.instance;
+  }) =>
+      SecretRepository._(
+        crypto: crypto,
+        database: database ?? NoSecretDatabase.instance,
+      );
+
+  SecretRepository._({
+    required this._crypto,
+    required this._database,
+  });
 
   final SecretCryptoService _crypto;
   final NoSecretDatabase _database;
