@@ -5,11 +5,11 @@ import 'package:sqflite/sqflite.dart';
 /// not plaintext. This is field-level encryption, not SQLCipher encryption of
 /// the entire SQLite file.
 class NoSecretDatabase {
-  NoSecretDatabase._({this._databasePath});
+  NoSecretDatabase._([this._databasePath]);
 
   /// Test-only constructor. Production code must use [instance].
   factory NoSecretDatabase.forTesting({required String databasePath}) =>
-      NoSecretDatabase._(_databasePath: databasePath);
+      NoSecretDatabase._(databasePath);
 
   static final NoSecretDatabase instance = NoSecretDatabase._();
   static const int schemaVersion = 2;
