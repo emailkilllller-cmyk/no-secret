@@ -5,6 +5,8 @@ workflows:
     instance_type: mac_mini_m2
     environment:
       flutter: stable
+      groups:
+        - tron_api_credentials
       android_signing:
         - no_secret_release_2026
     scripts:
