@@ -96,9 +96,9 @@ class WalletAddressDerivationService {
         (purpose: 84, label: 'Native SegWit (P2WPKH)'),
       ];
       for (final spec in btcSpecs) {
-        final path = "m/${spec.purpose}'/0'/${accountIndex}'/0/$addressIndex";
+        final path = "m/${spec.purpose}'/0'/$accountIndex'/0/$addressIndex";
         final account = root
-            .derivePath("m/${spec.purpose}'/0'/${accountIndex}'")
+            .derivePath("m/${spec.purpose}'/0'/$accountIndex'")
             .neuter();
         final publicKey = account.derivePath('0/$addressIndex').publicKey;
         final address = switch (spec.purpose) {
@@ -119,7 +119,7 @@ class WalletAddressDerivationService {
       // EVM: Ethereum and BNB Smart Chain use the same coin type 60 path.
       // An ERC-20 token uses the same wallet address as the native asset;
       // the token contract is a separate identifier, not a second wallet.
-      final evmPath = "m/44'/60'/${accountIndex}'/0/$addressIndex";
+      final evmPath = "m/44'/60'/$accountIndex'/0/$addressIndex";
       final evmKey = root.derivePath(evmPath).privateKey;
       if (evmKey == null) throw StateError('EVM child private key unavailable.');
       try {
@@ -154,7 +154,7 @@ class WalletAddressDerivationService {
 
       // TRON: BIP-44 coin type 195; public key is uncompressed, then Keccak-256
       // is applied to X||Y, followed by 0x41 and Base58Check.
-      final tronPath = "m/44'/195'/${accountIndex}'/0/$addressIndex";
+      final tronPath = "m/44'/195'/$accountIndex'/0/$addressIndex";
       final tronKey = root.derivePath(tronPath).privateKey;
       if (tronKey == null) throw StateError('TRON child private key unavailable.');
       try {
