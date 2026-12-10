@@ -163,7 +163,7 @@ void main() {
         expect(call['to'], WalletAddressDerivationService.ethereumUsdtContract);
         if (body['id'] == 2) {
           expect(call['data'], startsWith('0x70a08231'));
-          expect(call['data'], endsWith(ethUsdt.queryAddressHex));
+          expect(call['data'], endsWith(ethUsdt.queryAddressHex!));
           return http.Response(jsonEncode({
             'jsonrpc': '2.0', 'id': 2,
             'result': '0x${BigInt.from(12345678).toRadixString(16).padLeft(64, '0')}',
