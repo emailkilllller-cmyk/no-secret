@@ -6,7 +6,7 @@ workflows:
     environment:
       flutter: stable
       android_signing:
-        - no_secret_release
+        - no_secret_release_2026
     scripts:
       - name: Generate Android host and apply security/signing configuration
         script: bash tool/prepare_android_host.sh
