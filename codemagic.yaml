@@ -6,7 +6,7 @@ workflows:
     environment:
       flutter: stable
       android_signing:
-        - no_secret_release
+        - no_secret_release_2026
     scripts:
       - name: Generate Android host and apply security/signing configuration
         script: bash tool/prepare_android_host.sh
@@ -17,6 +17,6 @@ workflows:
       - name: Run unit tests
         script: flutter test
       - name: Build signed release APK
-        script: flutter build apk --release
+        script: flutter build apk --release --dart-define=TRONGRID_API_KEY="$TRONGRID_API_KEY"
     artifacts:
       - build/app/outputs/flutter-apk/*.apk

@@ -7,6 +7,8 @@ import '../../data/generated_phrase_repository.dart';
 import '../../security/phrase_generation_service.dart';
 import '../../security/secret_crypto_service.dart';
 import '../../security/secret_key_provider.dart';
+import '../../security/wallet_address_derivation_service.dart';
+import 'phrase_balance_scan_page.dart';
 
 class PhraseGenerationPage extends StatefulWidget {
   const PhraseGenerationPage({super.key});
@@ -107,6 +109,7 @@ class _PhraseGenerationPageState extends State<PhraseGenerationPage> {
   Future<void> _openBatch(GeneratedBatch batch) async {
     final rows = await _repository.listEncryptedRecords(batch.id);
     if (!mounted) return;
+    final navigator = Navigator.of(context);
     await showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
@@ -120,9 +123,23 @@ class _PhraseGenerationPageState extends State<PhraseGenerationPage> {
               Text('دسته ${batch.batchNumber} — ${batch.wordCount} کلمه',
                   style: Theme.of(context).textTheme.titleLarge),
               const SizedBox(height: 12),
+              FilledButton.icon(
+                onPressed: rows.isEmpty
+                    ? null
+                    : () {
+                        Navigator.pop(context);
+                        navigator.push(MaterialPageRoute<void>(
+                          builder: (_) => PhraseBalanceScanPage(batch: batch),
+                        ));
+                      },
+                icon: const Icon(Icons.manage_search),
+                label: const Text('بررسی موجودی همین پوشه'),
+              ),
+              const SizedBox(height: 12),
               for (var i = 0; i < rows.length; i++)
                 _PhraseRow(
-                  index: i + 1,
+                  index: rows[i]['phrase_number'] as int? ?? (i + 1),
+                  batchNumber: batch.batchNumber,
                   row: rows[i],
                   repository: _repository,
                   onDeleted: () async {
@@ -156,7 +173,9 @@ class _PhraseGenerationPageState extends State<PhraseGenerationPage> {
         const SizedBox(height: 8),
         const Text(
           'عبارت‌ها فقط روی دستگاه تولید و به‌صورت رمز‌شده ذخیره می‌شوند. '
-          'این بخش به استخراج آدرس یا بررسی موجودی متصل نیست.',
+          'با انتخاب آیکون کیف پول کنار هر عبارت، آدرس‌های عمومی به‌صورت محلی استخراج می‌شوند. '
+          'برای بررسی دسته‌ای، از زبانه «بررسی موجودی» یک پوشه را دستی انتخاب کنید؛ '
+          'فقط همان پوشه اسکن می‌شود. بررسی توکن‌ها و موجودی کامل کیف پول هنوز در این مرحله وجود ندارد.',
         ),
         const SizedBox(height: 18),
         SegmentedButton<int>(
@@ -222,12 +241,14 @@ class _PhraseGenerationPageState extends State<PhraseGenerationPage> {
 class _PhraseRow extends StatefulWidget {
   const _PhraseRow({
     required this.index,
+    required this.batchNumber,
     required this.row,
     required this.repository,
     required this.onDeleted,
   });
 
   final int index;
+  final int batchNumber;
   final Map<String, Object?> row;
   final GeneratedPhraseRepository repository;
   final Future<void> Function() onDeleted;
@@ -270,6 +291,41 @@ class _PhraseRowState extends State<_PhraseRow> {
     if (mounted) setState(() => _revealed = true);
   }
 
+  Future<void> _deriveAddresses() async {
+    if (_loading || _deriving) return;
+    setState(() => _deriving = true);
+    try {
+      final phrase = await _getPhrase();
+      final addresses = const WalletAddressDerivationService()
+          .deriveFirstReceiveAddresses(phrase);
+      // Do not keep the decrypted phrase cached after this operation.
+      _phrase = null;
+      _revealed = false;
+      if (!mounted) return;
+      await showModalBottomSheet<void>(
+        context: context,
+        isScrollControlled: true,
+        showDragHandle: true,
+        builder: (sheetContext) => _DerivedAddressesSheet(
+          addresses: addresses,
+          batchNumber: widget.batchNumber,
+          phraseNumber: widget.index,
+        ),
+      );
+    } catch (error) {
+      _phrase = null;
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('استخراج آدرس ناموفق بود: $error')),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _deriving = false);
+    }
+  }
+
+  bool _deriving = false;
+
   @override
   void dispose() {
     _phrase = null;
@@ -304,6 +360,13 @@ class _PhraseRowState extends State<_PhraseRow> {
               }
             },
             icon: const Icon(Icons.copy),
+          ),
+          IconButton(
+            tooltip: 'استخراج آدرس‌های عمومی',
+            onPressed: _loading || _deriving ? null : _deriveAddresses,
+            icon: _deriving
+                ? const SizedBox(width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2))
+                : const Icon(Icons.account_balance_wallet_outlined),
           ),
           Expanded(
             child: Text(
@@ -341,4 +404,101 @@ class _PhraseRowState extends State<_PhraseRow> {
       ),
     ),
   );
+}
+
+
+class _DerivedAddressesSheet extends StatelessWidget {
+  const _DerivedAddressesSheet({
+    required this.addresses,
+    required this.batchNumber,
+    required this.phraseNumber,
+  });
+
+  final List<DerivedWalletAddress> addresses;
+  final int batchNumber;
+  final int phraseNumber;
+
+  @override
+  Widget build(BuildContext context) => SafeArea(
+        child: SizedBox(
+          height: MediaQuery.of(context).size.height * 0.82,
+          child: ListView(
+            padding: const EdgeInsets.all(16),
+            children: [
+              Text('آدرس‌های عمومی استخراج‌شده',
+                  style: Theme.of(context).textTheme.titleLarge),
+              const SizedBox(height: 4),
+              Text(
+                'مربوط به عبارت شماره $phraseNumber از پوشه $batchNumber',
+                style: Theme.of(context).textTheme.titleMedium,
+              ),
+              const SizedBox(height: 8),
+              const Text(
+                'عبارت فقط روی دستگاه پردازش شد. برای بررسی موجودی، از زبانه '
+                '«بررسی موجودی» همین پوشه را دستی انتخاب کنید. اسکن پوشه با '
+                'سرعت حداکثر ۴ عبارت در دقیقه انجام می‌شود؛ این صفحه فقط آدرس‌ها '
+                'را نشان می‌دهد. عبارت بازیابی و کلید خصوصی به سرویس‌ها ارسال نمی‌شوند.',
+              ),
+              const SizedBox(height: 12),
+              for (final item in addresses)
+                Card(
+                  child: Padding(
+                    padding: const EdgeInsets.all(12),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text('${item.network} · ${item.asset}',
+                            style: Theme.of(context).textTheme.titleMedium),
+                        Text(item.addressType,
+                            style: Theme.of(context).textTheme.bodySmall),
+                        const SizedBox(height: 4),
+                        SelectableText(item.address,
+                            textDirection: TextDirection.ltr),
+                        const SizedBox(height: 4),
+                        Text('مسیر: ${item.derivationPath}',
+                            textDirection: TextDirection.ltr,
+                            style: Theme.of(context).textTheme.bodySmall),
+                        if (item.tokenContractAddress != null) ...[
+                          const SizedBox(height: 4),
+                          Text('قرارداد توکن: ${item.tokenContractAddress}',
+                              textDirection: TextDirection.ltr,
+                              style: Theme.of(context).textTheme.bodySmall),
+                        ],
+                        Align(
+                          alignment: Alignment.centerLeft,
+                          child: TextButton.icon(
+                            onPressed: () async {
+                              await Clipboard.setData(
+                                ClipboardData(text: item.address),
+                              );
+                              if (!context.mounted) return;
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                const SnackBar(
+                                  content: Text('آدرس عمومی کپی شد.'),
+                                ),
+                              );
+                            },
+                            icon: const Icon(Icons.copy),
+                            label: const Text('کپی آدرس'),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              const SizedBox(height: 8),
+              const Text(
+                'محدوده آدرس‌های فعلی فقط شاخص دریافت ۰ از حساب ۰ است. '
+                'همه آدرس‌های دیگر، شاخه تغییر، توکن‌های ناشناخته و ارزش دلاری '
+                'هنوز بررسی نمی‌شوند؛ بنابراین این گزارش، موجودی کامل کیف پول نیست.',
+              ),
+              const SizedBox(height: 8),
+              const Text(
+                'هشدار آزمایشی: موتور رمزنگاری انتخاب‌شده هنوز ممیزی امنیتی مستقل نشده است؛ '
+                'از این نسخه برای نگهداری دارایی واقعی استفاده نکنید.',
+              ),
+            ],
+          ),
+        ),
+      );
 }

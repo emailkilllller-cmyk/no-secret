@@ -61,3 +61,17 @@ See `README_STAGE3.md` for the local-only BIP-39 archive implementation and outs
 
 ## Stage 4
 See `README_STAGE4_ANDROID_HARDENING.md` for Android host hardening, fail-closed key checks, and device verification requirements.
+
+
+## Stage 5 address derivation and manual native-balance checks
+See `README_STAGE5_ADDRESS_DERIVATION.md` for initial derivation paths and native-asset checks.
+
+## Stage 6 official USDT and balance-check review
+See `README_STAGE6_USDT_AND_BALANCE_REVIEW.md` for official Ethereum/ERC-20 and TRON/TRC-20 USDT
+contracts, read-only token balance queries, chain verification, TronGrid API-key requirements, and
+remaining limitations. This stage is experimental and is not approved for real funds.
+
+
+## Stage 8 — Manual folder balance scan
+
+See `README_STAGE8_MANUAL_FOLDER_BALANCE_SCAN.md` for the folder-selection workflow, persisted progress, and four-phrases-per-minute pacing.

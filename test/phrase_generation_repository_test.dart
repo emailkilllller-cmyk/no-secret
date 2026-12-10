@@ -124,6 +124,46 @@ void main() {
   );
 
   test(
+    'phrase numbers remain stable after deletion and are not reused',
+    () async {
+      final batch = await repository.getOrCreateActiveBatch(wordCount: 12);
+      for (var index = 1; index <= 4; index++) {
+        expect(
+          await repository.addPhraseIfUnique(
+            batchId: batch.id,
+            phrase: 'numbered phrase fixture $index',
+          ),
+          PhraseInsertResult.inserted,
+        );
+      }
+
+      var rows = await repository.listEncryptedRecords(batch.id);
+      expect(rows.map((row) => row['phrase_number']).toList(), [1, 2, 3, 4]);
+      await repository.deletePhrase(rows[1]['id'] as String);
+
+      expect(
+        await repository.addPhraseIfUnique(
+          batchId: batch.id,
+          phrase: 'numbered phrase fixture 5',
+        ),
+        PhraseInsertResult.inserted,
+      );
+      rows = await repository.listEncryptedRecords(batch.id);
+      expect(rows.map((row) => row['phrase_number']).toList(), [1, 3, 4, 5]);
+
+      final rawDatabase = await database.database;
+      final deletedTombstone = await rawDatabase.query(
+        'generated_phrase_fingerprints',
+        columns: ['batch_id', 'phrase_number', 'deleted_at'],
+        where: 'deleted_at IS NOT NULL',
+      );
+      expect(deletedTombstone, hasLength(1));
+      expect(deletedTombstone.single['batch_id'], batch.id);
+      expect(deletedTombstone.single['phrase_number'], 2);
+    },
+  );
+
+  test(
     'database rejects direct completion before the batch reaches 100',
     () async {
       final batch = await repository.getOrCreateActiveBatch(wordCount: 12);
@@ -426,6 +466,15 @@ void main() {
         retainedCounts.map((row) => row['phrase_count']).toList(),
         [100, 0, 1],
       );
+      final migratedPositions = await upgraded.rawQuery('''
+        SELECT MIN(phrase_number) AS first_number,
+               MAX(phrase_number) AS last_number,
+               COUNT(phrase_number) AS numbered_count
+        FROM generated_phrase_records WHERE batch_id = 1
+      ''');
+      expect(migratedPositions.single['first_number'], 1);
+      expect(migratedPositions.single['last_number'], 100);
+      expect(migratedPositions.single['numbered_count'], 100);
 
       final guards = await upgraded.rawQuery(
         "SELECT name FROM sqlite_master WHERE type IN ('index', 'trigger')",

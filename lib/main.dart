@@ -1,6 +1,13 @@
+import 'dart:async';
+
 import 'package:material_ui/material_ui.dart';
 
+import 'data/generated_phrase_repository.dart';
+import 'data/phrase_balance_scan_repository.dart';
+import 'features/phrase_generation/phrase_balance_scan_page.dart';
 import 'features/phrase_generation/phrase_generation_page.dart';
+import 'security/secret_crypto_service.dart';
+import 'security/secret_key_provider.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -97,7 +104,7 @@ class HomePage extends StatelessWidget {
     items: [
       _InfoTile(icon: Icons.shield_outlined, title: 'حفاظت محلی', detail: 'اطلاعات حساس برای پردازش به سرویس‌های بیرونی ارسال نمی‌شوند.'),
       _InfoTile(icon: Icons.wallet_outlined, title: 'کیف پول‌ها', detail: 'کیف پول‌های ثبت‌شده و وضعیت آخرین بررسی در این بخش مدیریت می‌شوند.'),
-      _InfoTile(icon: Icons.history, title: 'بررسی دستی', detail: 'بررسی موجودی فقط با اقدام شما و از صفحه همان کیف پول آغاز خواهد شد.'),
+      _InfoTile(icon: Icons.history, title: 'بررسی دستی', detail: 'در زبانه بررسی موجودی، پوشه عبارت موردنظر را دستی انتخاب کنید؛ فقط همان پوشه بررسی می‌شود.'),
     ],
   );
 }
@@ -115,14 +122,98 @@ class WalletsPage extends StatelessWidget {
   );
 }
 
-class BalancePage extends StatelessWidget {
+class BalancePage extends StatefulWidget {
   const BalancePage({super.key});
+
   @override
-  Widget build(BuildContext context) => const _PageContent(
-    title: 'بررسی موجودی',
-    subtitle: 'گزارش بررسی‌ها و تغییرات قبلی',
-    items: [
-      _InfoTile(icon: Icons.manage_search_outlined, title: 'هنوز گزارشی وجود ندارد', detail: 'شروع بررسی فقط از صفحه اختصاصی هر کیف پول انجام می‌شود؛ این بخش برای گزارش‌هاست.'),
+  State<BalancePage> createState() => _BalancePageState();
+}
+
+class _BalancePageState extends State<BalancePage> {
+  late final GeneratedPhraseRepository _phraseRepository;
+  final PhraseBalanceScanRepository _scanRepository =
+      PhraseBalanceScanRepository();
+  List<({GeneratedBatch batch, PhraseBalanceScanState? scanState})> _folders = [];
+  bool _loading = true;
+
+  @override
+  void initState() {
+    super.initState();
+    _phraseRepository = GeneratedPhraseRepository(
+      crypto: SecretCryptoService(AndroidSecretKeyProvider()),
+    );
+    unawaited(_refresh());
+  }
+
+  Future<void> _refresh() async {
+    final batches = await _phraseRepository.listBatches();
+    final folders = <({GeneratedBatch batch, PhraseBalanceScanState? scanState})>[];
+    for (final batch in batches) {
+      final state = await _scanRepository.getState(batch.id);
+      folders.add((batch: batch, scanState: state));
+    }
+    if (!mounted) return;
+    setState(() {
+      _folders = folders;
+      _loading = false;
+    });
+  }
+
+  Future<void> _openFolder(GeneratedBatch batch) async {
+    await Navigator.of(context).push(MaterialPageRoute<void>(
+      builder: (_) => PhraseBalanceScanPage(batch: batch),
+    ));
+    await _refresh();
+  }
+
+  String _scanStatus(PhraseBalanceScanState? state) {
+    if (state == null) return 'هنوز بررسی نشده';
+    if (state.status == 'in_progress') return 'بررسی ناتمام';
+    if (state.status == 'completed') return 'بررسی تکمیل‌شده';
+    if (state.nextAllowedAt != null) return 'متوقف‌شده · قابل ادامه';
+    return 'هنوز بررسی نشده';
+  }
+
+  @override
+  Widget build(BuildContext context) => ListView(
+    padding: const EdgeInsets.all(16),
+    children: [
+      Text('بررسی موجودی', style: Theme.of(context).textTheme.headlineSmall),
+      const SizedBox(height: 6),
+      const Text(
+        'پوشه موردنظر را خودتان انتخاب کنید. فقط عبارت‌های همان پوشه بررسی '
+        'می‌شوند و هیچ پوشه دیگری به‌صورت خودکار اسکن نمی‌شود.',
+      ),
+      const SizedBox(height: 8),
+      const Text(
+        'سرعت بررسی حداکثر ۴ عبارت در دقیقه است؛ بررسی عبارت‌ها به‌ترتیب '
+        'انجام می‌شود و می‌توانید پس از توقف، ادامه دهید.',
+      ),
+      const SizedBox(height: 16),
+      if (_loading)
+        const Center(child: CircularProgressIndicator())
+      else if (_folders.isEmpty)
+        const _InfoTile(
+          icon: Icons.folder_open_outlined,
+          title: 'هنوز پوشه‌ای وجود ندارد',
+          detail: 'ابتدا از بخش «تولید عبارت» یک یا چند پوشه بسازید.',
+        )
+      else ...[
+        Text('انتخاب پوشه', style: Theme.of(context).textTheme.titleMedium),
+        const SizedBox(height: 8),
+        for (final folder in _folders)
+          Card(
+            child: ListTile(
+              leading: const Icon(Icons.folder_outlined),
+              title: Text('پوشه شماره ${folder.batch.batchNumber}'),
+              subtitle: Text(
+                '${folder.batch.completedCount} عبارت · ${_scanStatus(folder.scanState)}',
+              ),
+              trailing: const Icon(Icons.chevron_left),
+              onTap: () => _openFolder(folder.batch),
+            ),
+          ),
+      ],
     ],
   );
 }
@@ -152,7 +243,7 @@ class SettingsPage extends StatelessWidget {
       const SizedBox(height: 20),
       const _InfoTile(icon: Icons.security_outlined, title: 'امنیت', detail: 'رمزنگاری محلی، حفاظت کلیدها و سیاست عدم پشتیبان‌گیری ابری در مراحل بعدی تکمیل می‌شوند.'),
       const _InfoTile(icon: Icons.notifications_off_outlined, title: 'اعلان‌ها', detail: 'اعلان اندرویدی برای تغییر موجودی در طراحی فعال نیست.'),
-      const _InfoTile(icon: Icons.info_outline, title: 'نسخه', detail: '0.1.0 — اسکلت اولیه رابط کاربری'),
+      const _InfoTile(icon: Icons.info_outline, title: 'نسخه', detail: '0.2.3 — بررسی دستی موجودی پوشه‌ها با محدودیت ۴ عبارت در دقیقه (آزمایشی)'),
     ],
   );
 }

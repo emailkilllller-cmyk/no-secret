@@ -201,10 +201,23 @@ class GeneratedPhraseRepository {
       ''', [fingerprint, fingerprint]);
       if (existing.isNotEmpty) return PhraseInsertResult.duplicate;
 
+      final positionRows = await txn.rawQuery('''
+        SELECT COALESCE(MAX(position), 0) AS last_position
+        FROM (
+          SELECT phrase_number AS position
+          FROM generated_phrase_records WHERE batch_id = ?
+          UNION ALL
+          SELECT phrase_number AS position
+          FROM generated_phrase_fingerprints WHERE batch_id = ?
+        )
+      ''', [batchId, batchId]);
+      final phraseNumber = (Sqflite.firstIntValue(positionRows) ?? 0) + 1;
       final now = DateTime.now().toUtc().toIso8601String();
       await txn.insert('generated_phrase_fingerprints', {
         'fingerprint': fingerprint,
         'first_seen_at': now,
+        'batch_id': batchId,
+        'phrase_number': phraseNumber,
       });
       await txn.insert('generated_phrase_records', {
         'id': recordId,
@@ -212,6 +225,7 @@ class GeneratedPhraseRepository {
         'encrypted_phrase': encrypted,
         'fingerprint': fingerprint,
         'created_at': now,
+        'phrase_number': phraseNumber,
       });
       return PhraseInsertResult.inserted;
     });
@@ -349,10 +363,10 @@ class GeneratedPhraseRepository {
     final db = await _database.database;
     return db.query(
       'generated_phrase_records',
-      columns: ['id', 'batch_id', 'encrypted_phrase', 'created_at'],
+      columns: ['id', 'batch_id', 'encrypted_phrase', 'created_at', 'phrase_number'],
       where: 'batch_id = ?',
       whereArgs: [batchId],
-      orderBy: 'created_at ASC',
+      orderBy: 'phrase_number ASC, created_at ASC',
     );
   }
 
@@ -388,6 +402,11 @@ class GeneratedPhraseRepository {
       await txn.delete(
         'generated_phrase_records',
         where: 'id = ?',
+        whereArgs: [recordId],
+      );
+      await txn.delete(
+        'phrase_balance_scan_results',
+        where: 'phrase_record_id = ?',
         whereArgs: [recordId],
       );
       final tombstoneUpdated = await txn.update(

@@ -5,15 +5,14 @@ import 'package:sqflite/sqflite.dart';
 /// not plaintext. This is field-level encryption, not SQLCipher encryption of
 /// the entire SQLite file.
 class NoSecretDatabase {
-  NoSecretDatabase._({String? databasePath})
-      : _databasePath = databasePath;
+  NoSecretDatabase._([this._databasePath]);
 
   /// Test-only constructor. Production code must use [instance].
   factory NoSecretDatabase.forTesting({required String databasePath}) =>
-      NoSecretDatabase._(databasePath: databasePath);
+      NoSecretDatabase._(databasePath);
 
   static final NoSecretDatabase instance = NoSecretDatabase._();
-  static const int schemaVersion = 2;
+  static const int schemaVersion = 4;
 
   final String? _databasePath;
   Database? _database;
@@ -54,6 +53,108 @@ class NoSecretDatabase {
       await _normalizeLegacyBatchOverflow(db);
       await _applyV2Guards(db);
     }
+    if (oldVersion < 3 && newVersion >= 3) {
+      await _upgradePhrasePositions(db);
+    }
+    if (oldVersion < 4 && newVersion >= 4) {
+      await _createPhraseBalanceScanTables(db);
+    }
+  }
+
+  Future<bool> _hasColumn(DatabaseExecutor db, String table, String column) async {
+    final columns = await db.rawQuery('PRAGMA table_info($table)');
+    return columns.any((row) => row['name'] == column);
+  }
+
+  Future<void> _upgradePhrasePositions(Database db) async {
+    // Older test/legacy databases may not have the fingerprint tombstone
+    // table. Create it before backfilling current records.
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS generated_phrase_fingerprints (
+        fingerprint TEXT PRIMARY KEY,
+        first_seen_at TEXT NOT NULL,
+        deleted_at TEXT
+      )
+    ''');
+
+    if (!await _hasColumn(db, 'generated_phrase_records', 'phrase_number')) {
+      await db.execute(
+        'ALTER TABLE generated_phrase_records ADD COLUMN phrase_number INTEGER',
+      );
+    }
+    if (!await _hasColumn(db, 'generated_phrase_fingerprints', 'batch_id')) {
+      await db.execute(
+        'ALTER TABLE generated_phrase_fingerprints ADD COLUMN batch_id INTEGER',
+      );
+    }
+    if (!await _hasColumn(db, 'generated_phrase_fingerprints', 'phrase_number')) {
+      await db.execute(
+        'ALTER TABLE generated_phrase_fingerprints ADD COLUMN phrase_number INTEGER',
+      );
+    }
+
+    // Preserve the insertion order of all still-present legacy phrases. Old
+    // tombstones that were deleted before this migration have no batch/position
+    // metadata in the v2 schema, so their original position cannot be
+    // reconstructed; they continue to block duplicate generation globally.
+    final batches = await db.query(
+      'generated_batches',
+      columns: ['id'],
+      orderBy: 'batch_number ASC',
+    );
+    for (final batch in batches) {
+      final batchId = batch['id'] as int;
+      final records = await db.query(
+        'generated_phrase_records',
+        columns: ['id', 'fingerprint', 'created_at'],
+        where: 'batch_id = ?',
+        whereArgs: [batchId],
+        orderBy: 'created_at ASC, rowid ASC',
+      );
+      for (var index = 0; index < records.length; index++) {
+        final record = records[index];
+        final phraseNumber = index + 1;
+        final fingerprint = record['fingerprint'] as String;
+        final createdAt = record['created_at'] as String;
+        await db.update(
+          'generated_phrase_records',
+          {'phrase_number': phraseNumber},
+          where: 'id = ?',
+          whereArgs: [record['id']],
+        );
+        await db.insert(
+          'generated_phrase_fingerprints',
+          {
+            'fingerprint': fingerprint,
+            'first_seen_at': createdAt,
+            'batch_id': batchId,
+            'phrase_number': phraseNumber,
+          },
+          conflictAlgorithm: ConflictAlgorithm.ignore,
+        );
+        await db.update(
+          'generated_phrase_fingerprints',
+          {'batch_id': batchId, 'phrase_number': phraseNumber},
+          where: 'fingerprint = ?',
+          whereArgs: [fingerprint],
+        );
+      }
+    }
+
+    await _applyV3Indexes(db);
+  }
+
+  Future<void> _applyV3Indexes(DatabaseExecutor db) async {
+    await db.execute('''
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_generated_phrase_batch_number
+      ON generated_phrase_records(batch_id, phrase_number)
+      WHERE phrase_number IS NOT NULL
+    ''');
+    await db.execute('''
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_generated_fingerprint_batch_number
+      ON generated_phrase_fingerprints(batch_id, phrase_number)
+      WHERE batch_id IS NOT NULL AND phrase_number IS NOT NULL
+    ''');
   }
 
   Future<void> _normalizeLegacyBatchOverflow(Database db) async {
@@ -237,6 +338,7 @@ class NoSecretDatabase {
         fingerprint TEXT NOT NULL UNIQUE,
         created_at TEXT NOT NULL,
         deleted_at TEXT,
+        phrase_number INTEGER,
         FOREIGN KEY(batch_id) REFERENCES generated_batches(id)
       )
     ''');
@@ -250,9 +352,12 @@ class NoSecretDatabase {
       CREATE TABLE generated_phrase_fingerprints (
         fingerprint TEXT PRIMARY KEY,
         first_seen_at TEXT NOT NULL,
-        deleted_at TEXT
+        deleted_at TEXT,
+        batch_id INTEGER,
+        phrase_number INTEGER
       )
     ''');
+    await _applyV3Indexes(db);
 
     await db.execute('''
       CREATE TABLE balance_check_runs (
@@ -282,7 +387,55 @@ class NoSecretDatabase {
       'CREATE INDEX idx_balance_snapshot_run ON balance_snapshots(check_run_id)',
     );
 
+    await _createPhraseBalanceScanTables(db);
     await _applyV2Guards(db);
+  }
+
+  Future<void> _createPhraseBalanceScanTables(DatabaseExecutor db) async {
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS phrase_balance_scan_runs (
+        batch_id INTEGER PRIMARY KEY,
+        status TEXT NOT NULL CHECK(status IN ('in_progress', 'paused', 'completed')),
+        last_completed_phrase_number INTEGER NOT NULL DEFAULT 0,
+        completed_phrases INTEGER NOT NULL DEFAULT 0,
+        total_phrases INTEGER NOT NULL DEFAULT 0,
+        next_allowed_at TEXT,
+        started_at TEXT,
+        updated_at TEXT NOT NULL,
+        finished_at TEXT,
+        FOREIGN KEY(batch_id) REFERENCES generated_batches(id) ON DELETE CASCADE
+      )
+    ''');
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS phrase_balance_scan_results (
+        id TEXT PRIMARY KEY,
+        batch_id INTEGER NOT NULL,
+        phrase_record_id TEXT NOT NULL,
+        phrase_number INTEGER NOT NULL,
+        network TEXT NOT NULL,
+        asset TEXT NOT NULL,
+        address_type TEXT NOT NULL,
+        derivation_path TEXT NOT NULL,
+        public_address TEXT NOT NULL,
+        token_contract_address TEXT,
+        result_status TEXT NOT NULL,
+        provider TEXT NOT NULL,
+        checked_at TEXT NOT NULL,
+        atomic_amount TEXT,
+        decimals INTEGER,
+        message TEXT
+      )
+    ''');
+    await db.execute('''
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_phrase_balance_result_identity
+      ON phrase_balance_scan_results(
+        phrase_record_id, network, asset, public_address
+      )
+    ''');
+    await db.execute('''
+      CREATE INDEX IF NOT EXISTS idx_phrase_balance_result_batch_phrase
+      ON phrase_balance_scan_results(batch_id, phrase_number)
+    ''');
   }
 
   Future<void> close() async {
