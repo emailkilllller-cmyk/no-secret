@@ -11,7 +11,7 @@ void main() {
       final result = service.deriveFirstReceiveAddresses(publicBip39Vector);
       final bitcoin = result.where((item) => item.network == 'Bitcoin').toList();
 
-      expect(result, hasLength(8));
+      expect(result, hasLength(14));
       expect(bitcoin, hasLength(3));
       expect(bitcoin[0].derivationPath, "m/44'/0'/0'/0/0");
       expect(bitcoin[0].address, '1LqBGSKuX5yYUonjxT5qGfpUsXKYYWeabA');
@@ -19,6 +19,10 @@ void main() {
       expect(bitcoin[1].address, '37VucYSaXLCAsxYyAPfbSi9eh4iEcbShgf');
       expect(bitcoin[2].derivationPath, "m/84'/0'/0'/0/0");
       expect(bitcoin[2].address, 'bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu');
+      expect(
+        bitcoin.map((item) => item.stableDerivationProfile).toList(),
+        ['BIP44-0', 'BIP49-0', 'BIP84-0'],
+      );
     });
 
     test('derives checksummed Ethereum and same BSC EVM address', () {
@@ -30,6 +34,8 @@ void main() {
       expect(ethereum.address, '0x9858EfFD232B4033E47d90003D41EC34EcaEda94');
       expect(bsc.address, ethereum.address);
       expect(bsc.derivationPath, ethereum.derivationPath);
+      expect(ethereum.stableDerivationProfile, 'BIP44-60');
+      expect(bsc.stableDerivationProfile, 'BIP44-60');
     });
 
     test('derives TRON using coin type 195 and Base58Check', () {
@@ -41,6 +47,7 @@ void main() {
 
       expect(tron.derivationPath, "m/44'/195'/0'/0/0");
       expect(tron.address, 'TPiD26cc1vptLxwYmw4waHTPCNgqtZ5SCX');
+      expect(tron.stableDerivationProfile, 'BIP44-195');
     });
 
 
@@ -55,6 +62,34 @@ void main() {
           WalletAddressDerivationService.ethereumUsdtContract);
       expect(usdt.queryAddressHex, ethereum.address.substring(2).toLowerCase());
       expect(usdt.addressType, contains('ERC-20'));
+    });
+
+    test('registers the five additional official Ethereum token identities', () {
+      final result = service.deriveFirstReceiveAddresses(publicBip39Vector);
+      final evm = result.singleWhere(
+        (item) => item.network == 'Ethereum' && item.asset == 'ETH',
+      );
+      for (final symbol in ['USDC', 'DAI', 'LINK', 'LEO', 'WBT']) {
+        final token = result.singleWhere(
+          (item) => item.network == 'Ethereum' && item.asset == symbol,
+        );
+        expect(token.address, evm.address);
+        expect(token.derivationPath, evm.derivationPath);
+        expect(token.queryAddressHex, evm.address.substring(2).toLowerCase());
+        expect(token.tokenContractAddress, isNotNull);
+      }
+    });
+
+    test('registers HYPE on HyperEVM using the EVM account path', () {
+      final result = service.deriveFirstReceiveAddresses(publicBip39Vector);
+      final evm = result.singleWhere(
+        (item) => item.network == 'Ethereum' && item.asset == 'ETH',
+      );
+      final hype = result.singleWhere(
+        (item) => item.network == 'HyperEVM' && item.asset == 'HYPE',
+      );
+      expect(hype.address, evm.address);
+      expect(hype.derivationPath, evm.derivationPath);
     });
 
     test('derives official TRON USDT on the same TRC-20 wallet address', () {

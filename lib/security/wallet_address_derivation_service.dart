@@ -2,6 +2,8 @@ import 'dart:typed_data';
 
 import 'package:crypto_wallet_core/crypto_wallet_core.dart' as core;
 
+import 'network_registry.dart';
+
 /// Public address data only. This model deliberately has no private-key,
 /// seed, mnemonic, or extended-private-key fields.
 class DerivedWalletAddress {
@@ -13,6 +15,9 @@ class DerivedWalletAddress {
     required this.address,
     this.tokenContractAddress,
     this.queryAddressHex,
+    this.networkId,
+    this.assetId,
+    this.derivationProfile,
   });
 
   final String network;
@@ -27,6 +32,73 @@ class DerivedWalletAddress {
   /// Public 20-byte address payload used by contract balanceOf(address) calls.
   /// This is hex without a 0x prefix and contains no private material.
   final String? queryAddressHex;
+
+  /// Stable chain identity, separate from its UI display name.
+  final String? networkId;
+
+  /// Stable asset identity. For tokens this must include the contract/Mint.
+  final String? assetId;
+
+  /// Named derivation profile for audit and result de-duplication.
+  final String? derivationProfile;
+
+  String get stableNetworkId => networkId ?? switch (network) {
+        'Bitcoin' => 'bip122:000000000019d6689c085ae165831e93',
+        'Ethereum' => 'eip155:1',
+        'BNB Smart Chain' => 'eip155:56',
+        'TRON' => 'tron:mainnet',
+        'HyperEVM' => 'eip155:999',
+        'HyperCore' => 'hyperliquid:core',
+        'Solana' => 'solana:mainnet',
+        'XRP Ledger' => 'xrpl:mainnet',
+        'Zcash' => 'zcash:mainnet',
+        'Dogecoin' => 'doge:mainnet',
+        'Bitcoin Cash' => 'bch:mainnet',
+        'Litecoin' => 'ltc:mainnet',
+        'Cardano' => 'cardano:mainnet',
+        'Stellar' => 'stellar:public',
+        'NEAR' => 'near:mainnet',
+        _ => 'unknown:${network.toLowerCase().replaceAll(' ', '-')}',
+      };
+
+  String get stableAssetId {
+    final contract = tokenContractAddress;
+    if (contract == null) return assetId ?? 'native:$asset';
+    // EVM contract addresses are case-insensitive; Base58 identifiers such as
+    // TRON and Solana mints are case-sensitive and must retain their casing.
+    final normalizedContract = network == 'Ethereum'
+        ? contract.toLowerCase()
+        : contract;
+    return assetId ?? 'token:$normalizedContract';
+  }
+
+  String get stableDerivationProfile {
+    final explicit = derivationProfile;
+    if (explicit != null && explicit.isNotEmpty) return explicit;
+
+    final bitcoin = RegExp(r"^m/(44|49|84)'/0'/[0-9]+'/0/[0-9]+$")
+        .firstMatch(derivationPath);
+    if (network == 'Bitcoin' && bitcoin != null) {
+      return 'BIP${bitcoin.group(1)}-0';
+    }
+    if ((network == 'Ethereum' ||
+            network == 'BNB Smart Chain' ||
+            network == 'HyperEVM') &&
+        RegExp(r"^m/44'/60'/[0-9]+'/0/[0-9]+$")
+            .hasMatch(derivationPath)) {
+      return 'BIP44-60';
+    }
+    if (network == 'TRON' &&
+        RegExp(r"^m/44'/195'/[0-9]+'/0/[0-9]+$")
+            .hasMatch(derivationPath)) {
+      return 'BIP44-195';
+    }
+    // Do not truncate an unknown path into a potentially colliding profile.
+    return 'legacy-path:$derivationPath';
+  }
+
+  String get stableIdentity =>
+      '$stableNetworkId|$stableAssetId|$stableDerivationProfile|$derivationPath|$address';
 }
 
 /// Local-only BIP-39/BIP-32 address derivation for the first receive address.
@@ -55,6 +127,11 @@ class WalletAddressDerivationService {
       '0xdAC17F958D2ee523a2206206994597C13D831ec7';
   static const String tronUsdtContract =
       'TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t';
+  static const String ethereumUsdcContract = NetworkRegistry.ethereumUsdc;
+  static const String ethereumDaiContract = NetworkRegistry.ethereumDai;
+  static const String ethereumLinkContract = NetworkRegistry.ethereumLink;
+  static const String ethereumLeoContract = NetworkRegistry.ethereumLeo;
+  static const String ethereumWbtContract = NetworkRegistry.ethereumWbt;
 
   List<DerivedWalletAddress> deriveFirstReceiveAddresses(
     String mnemonic, {
@@ -113,6 +190,7 @@ class WalletAddressDerivationService {
           addressType: spec.label,
           derivationPath: path,
           address: address,
+          derivationProfile: 'BIP${spec.purpose}-0',
         ));
       }
 
@@ -131,6 +209,7 @@ class WalletAddressDerivationService {
           addressType: 'EVM (EIP-55)',
           derivationPath: evmPath,
           address: evmAddress,
+          derivationProfile: 'BIP44-60',
         ));
         results.add(DerivedWalletAddress(
           network: 'Ethereum',
@@ -138,6 +217,7 @@ class WalletAddressDerivationService {
           addressType: 'ERC-20 · Tether USDt',
           derivationPath: evmPath,
           address: evmAddress,
+          derivationProfile: 'BIP44-60',
           tokenContractAddress: ethereumUsdtContract,
           queryAddressHex: evmAddressHex,
         ));
@@ -147,6 +227,37 @@ class WalletAddressDerivationService {
           addressType: 'EVM (همان آدرس اتریوم)',
           derivationPath: evmPath,
           address: evmAddress,
+          derivationProfile: 'BIP44-60',
+        ));
+
+        // Ethereum tokens reuse the same public EVM address. Each contract
+        // is stored as a distinct asset identity and checked independently.
+        const ethereumTokens = <({String symbol, String contract, String label})>[
+          (symbol: 'USDC', contract: ethereumUsdcContract, label: 'USD Coin'),
+          (symbol: 'DAI', contract: ethereumDaiContract, label: 'Dai'),
+          (symbol: 'LINK', contract: ethereumLinkContract, label: 'Chainlink'),
+          (symbol: 'LEO', contract: ethereumLeoContract, label: 'UNUS SED LEO'),
+          (symbol: 'WBT', contract: ethereumWbtContract, label: 'WhiteBIT Coin'),
+        ];
+        for (final token in ethereumTokens) {
+          results.add(DerivedWalletAddress(
+            network: 'Ethereum',
+            asset: token.symbol,
+            addressType: 'ERC-20 · ${token.label}',
+            derivationPath: evmPath,
+            address: evmAddress,
+            derivationProfile: 'BIP44-60',
+            tokenContractAddress: token.contract,
+            queryAddressHex: evmAddressHex,
+          ));
+        }
+        results.add(DerivedWalletAddress(
+          network: 'HyperEVM',
+          asset: 'HYPE',
+          addressType: 'EVM native · HyperEVM',
+          derivationPath: evmPath,
+          address: evmAddress,
+          derivationProfile: 'BIP44-60',
         ));
       } finally {
         evmKey.fillRange(0, evmKey.length, 0);
@@ -181,6 +292,7 @@ class WalletAddressDerivationService {
           addressType: 'Base58Check',
           derivationPath: tronPath,
           address: tronAddress,
+          derivationProfile: 'BIP44-195',
         ));
         results.add(DerivedWalletAddress(
           network: 'TRON',
@@ -188,6 +300,7 @@ class WalletAddressDerivationService {
           addressType: 'TRC-20 · Tether USDt',
           derivationPath: tronPath,
           address: tronAddress,
+          derivationProfile: 'BIP44-195',
           tokenContractAddress: tronUsdtContract,
           queryAddressHex: tronAddressHex,
         ));

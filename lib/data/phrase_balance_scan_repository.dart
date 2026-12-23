@@ -1,6 +1,7 @@
 import 'package:sqflite/sqflite.dart';
 
 import '../security/native_balance_check_service.dart';
+import '../security/network_registry.dart';
 import '../security/wallet_address_derivation_service.dart';
 import 'no_secret_database.dart';
 
@@ -17,6 +18,7 @@ class PhraseBalanceScanState {
     required this.completedPhrases,
     required this.totalPhrases,
     required this.updatedAt,
+    required this.scanPlanVersion,
     this.nextAllowedAt,
     this.startedAt,
     this.finishedAt,
@@ -28,6 +30,7 @@ class PhraseBalanceScanState {
   final int completedPhrases;
   final int totalPhrases;
   final String updatedAt;
+  final String scanPlanVersion;
   final String? nextAllowedAt;
   final String? startedAt;
   final String? finishedAt;
@@ -41,6 +44,7 @@ class PhraseBalanceScanState {
         completedPhrases: row['completed_phrases'] as int,
         totalPhrases: row['total_phrases'] as int,
         updatedAt: row['updated_at'] as String,
+        scanPlanVersion: row['scan_plan_version'] as String? ?? '',
         nextAllowedAt: row['next_allowed_at'] as String?,
         startedAt: row['started_at'] as String?,
         finishedAt: row['finished_at'] as String?,
@@ -54,6 +58,29 @@ class PhraseBalanceScanRepository {
       : _database = database ?? NoSecretDatabase.instance;
 
   final NoSecretDatabase _database;
+
+  /// Bump this when derivation behavior changes without a corresponding
+  /// NetworkRegistry definition change. Registry changes are fingerprinted
+  /// automatically below.
+  static const int derivationPlanRevision = 2;
+
+  static String get currentScanPlanVersion {
+    final entries = NetworkRegistry.definitions
+        .where((definition) => definition.scanReady)
+        .map((definition) => <String>[
+              definition.network,
+              definition.networkId,
+              definition.asset,
+              definition.assetId,
+              definition.derivationProfile,
+              definition.contractAddress ?? '',
+              definition.decimals?.toString() ?? '',
+              definition.state.name,
+            ].join('\u001f'))
+        .toList()
+      ..sort();
+    return 'derivation-rev-$derivationPlanRevision\n${entries.join('\n')}';
+  }
 
   Future<PhraseBalanceScanState?> getState(int batchId) async {
     final db = await _database.database;
@@ -81,33 +108,26 @@ class PhraseBalanceScanRepository {
         limit: 1,
       );
       final existing = existingRows.isEmpty ? null : existingRows.single;
-      var lastCompleted =
-          existing?['last_completed_phrase_number'] as int? ?? 0;
+      final currentPlanVersion = currentScanPlanVersion;
+      final storedPlanVersion =
+          existing?['scan_plan_version'] as String? ?? '';
+      final planChanged = existing != null &&
+          storedPlanVersion != currentPlanVersion;
 
-      // Stage 8 originally advanced the phrase cursor even when one or more
-      // providers returned `failed`. Repair such saved runs before calculating
-      // progress so those phrases are retried instead of silently skipped.
-      if (lastCompleted > 0) {
-        final failedRows = await txn.query(
-          'phrase_balance_scan_results',
-          columns: ['phrase_number'],
-          where: "batch_id = ? AND phrase_number <= ? "
-              "AND result_status NOT IN ('complete', 'accountNotFound')",
-          whereArgs: [batchId, lastCompleted],
-          orderBy: 'phrase_number ASC',
-          limit: 1,
-        );
-        if (failedRows.isNotEmpty) {
-          final firstFailedNumber = failedRows.first['phrase_number'] as int;
-          final precedingNumbers = phraseRows
-              .map((row) => row['phrase_number'] as int? ?? 0)
-              .where((number) => number < firstFailedNumber)
-              .toList();
-          lastCompleted = precedingNumbers.isEmpty
-              ? 0
-              : precedingNumbers.reduce((a, b) => a > b ? a : b);
-        }
-      }
+      // A saved cursor cannot be reused after the address plan changes. Rewind
+      // only the cursor; keep prior successful results so each phrase can skip
+      // already-confirmed addresses and query only newly-added/missing assets.
+      var lastCompleted = planChanged
+          ? 0
+          : (existing?['last_completed_phrase_number'] as int? ?? 0);
+
+      // Do not infer the current plan's completion from every historical
+      // result row. Rows from a retired asset/derivation profile are retained
+      // for audit, but must not rewind the cursor forever. Legacy cursors are
+      // invalidated once by the plan-version mismatch above. From this schema
+      // onward, advancePhrase() only moves the cursor after every address in
+      // the current expected-address set has a final response; failed/unknown
+      // responses for those current identities therefore cannot be skipped.
 
       final completedCount = phraseRows.where((row) {
         final number = row['phrase_number'] as int? ?? 0;
@@ -126,6 +146,7 @@ class PhraseBalanceScanRepository {
         'last_completed_phrase_number': lastCompleted,
         'completed_phrases': completedCount,
         'total_phrases': phraseRows.length,
+        'scan_plan_version': currentPlanVersion,
         'updated_at': now,
         'finished_at': status == 'completed'
             ? (existing?['finished_at'] as String?) ?? now
@@ -139,6 +160,7 @@ class PhraseBalanceScanRepository {
           'last_completed_phrase_number': 0,
           'completed_phrases': completedCount,
           'total_phrases': phraseRows.length,
+          'scan_plan_version': currentPlanVersion,
           'next_allowed_at': null,
           'started_at': null,
           'updated_at': now,
@@ -200,10 +222,13 @@ class PhraseBalanceScanRepository {
     await db.insert(
       'phrase_balance_scan_results',
       {
-        'id': '$phraseRecordId:${address.network}:${address.asset}:${address.address}',
+        'id': '$phraseRecordId:${address.stableIdentity}',
         'batch_id': batchId,
         'phrase_record_id': phraseRecordId,
         'phrase_number': phraseNumber,
+        'network_id': address.stableNetworkId,
+        'asset_id': address.stableAssetId,
+        'derivation_profile': address.stableDerivationProfile,
         'network': address.network,
         'asset': address.asset,
         'address_type': address.addressType,
@@ -214,6 +239,8 @@ class PhraseBalanceScanRepository {
         'provider': result.provider,
         'checked_at': result.checkedAt.toUtc().toIso8601String(),
         'atomic_amount': result.atomicAmount?.toString(),
+        'confirmed_atomic_amount': result.confirmedAtomicAmount?.toString(),
+        'pending_atomic_amount': result.pendingAtomicAmount?.toString(),
         'decimals': result.decimals,
         'message': result.message,
       },
@@ -297,21 +324,13 @@ class PhraseBalanceScanRepository {
       );
       final savedByKey = <String, Map<String, Object?>>{
         for (final row in savedRows)
-          _addressResultKey(
-            row['network'] as String,
-            row['asset'] as String,
-            row['public_address'] as String,
-          ): row,
+          _savedAddressResultKey(row): row,
       };
 
       final missing = <String>[];
       final unsuccessful = <String>[];
       for (final address in expectedAddresses) {
-        final key = _addressResultKey(
-          address.network,
-          address.asset,
-          address.address,
-        );
+        final key = address.stableIdentity;
         final saved = savedByKey[key];
         if (saved == null) {
           missing.add(key);
@@ -353,8 +372,26 @@ class PhraseBalanceScanRepository {
     });
   }
 
-  String _addressResultKey(String network, String asset, String address) =>
-      '$network|$asset|$address';
+  /// Returns only addresses that do not already have a final saved response.
+  /// Failed/unknown rows deliberately remain pending so they are retried.
+  List<DerivedWalletAddress> pendingAddresses({
+    required List<DerivedWalletAddress> expectedAddresses,
+    required List<Map<String, Object?>> savedResults,
+  }) {
+    final completedKeys = savedResults
+        .where((row) =>
+            row['result_status'] == 'complete' ||
+            row['result_status'] == 'accountNotFound')
+        .map(_savedAddressResultKey)
+        .toSet();
+    return expectedAddresses
+        .where((address) => !completedKeys.contains(address.stableIdentity))
+        .toList(growable: false);
+  }
+
+  String _savedAddressResultKey(Map<String, Object?> row) =>
+      '${row['network_id']}|${row['asset_id']}|${row['derivation_profile']}|'
+      '${row['derivation_path']}|${row['public_address']}';
 
   Future<void> reset({required int batchId, required int totalPhrases}) async {
     final db = await _database.database;
@@ -372,6 +409,7 @@ class PhraseBalanceScanRepository {
           'last_completed_phrase_number': 0,
           'completed_phrases': 0,
           'total_phrases': totalPhrases,
+          'scan_plan_version': currentScanPlanVersion,
           'next_allowed_at': null,
           'started_at': null,
           'updated_at': now,
@@ -423,20 +461,10 @@ class PhraseBalanceScanRepository {
           'Folder $batchId still has uncompleted phrase records.',
         );
       }
-      final unsuccessfulRows = await txn.query(
-        'phrase_balance_scan_results',
-        columns: ['phrase_number'],
-        where: "batch_id = ? AND phrase_number <= ? "
-            "AND result_status NOT IN ('complete', 'accountNotFound')",
-        whereArgs: [batchId, cursor],
-        orderBy: 'phrase_number ASC',
-        limit: 1,
-      );
-      if (unsuccessfulRows.isNotEmpty) {
-        throw StateError(
-          'Folder $batchId contains an unsuccessful address lookup.',
-        );
-      }
+      // Do not scan every historical result row here. The current plan's
+      // address set was already validated phrase-by-phrase by advancePhrase().
+      // Retired assets may legitimately retain old failed/unknown rows; those
+      // rows must not block completion after the scan plan has changed.
       await txn.update(
         'phrase_balance_scan_runs',
         {

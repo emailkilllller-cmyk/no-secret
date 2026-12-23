@@ -84,6 +84,45 @@ void main() {
       service.close();
     });
 
+    test('stops further calls to a provider after HTTP 403', () async {
+      const secondBtc = DerivedWalletAddress(
+        network: 'Bitcoin',
+        asset: 'BTC',
+        addressType: 'Native SegWit',
+        derivationPath: "m/84'/0'/0'/0/1",
+        address: 'bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh',
+      );
+      var requestCount = 0;
+      final client = MockClient((request) async {
+        requestCount++;
+        return http.Response('forbidden', 403);
+      });
+      final service = NativeBalanceCheckService(client: client);
+      final results = await service.checkAll([btc, secondBtc]);
+      expect(requestCount, 1);
+      expect(results, hasLength(2));
+      expect(results.first.status, BalanceCheckStatus.failed);
+      expect(results.first.forbidden, isTrue);
+      expect(results.last.status, BalanceCheckStatus.failed);
+      expect(results.last.forbidden, isTrue);
+      service.close();
+    });
+
+    test('preserves Retry-After on a throttled provider response', () async {
+      final client = MockClient((request) async => http.Response(
+        'rate limited',
+        429,
+        headers: const {'retry-after': '7'},
+      ));
+      final service = NativeBalanceCheckService(client: client);
+      final result = await service.checkOne(btc);
+      expect(result.status, BalanceCheckStatus.failed);
+      expect(result.throttled, isTrue);
+      expect(result.retryAfter, const Duration(seconds: 7));
+      expect(result.atomicAmount, isNull);
+      service.close();
+    });
+
     test('adds confirmed and mempool Bitcoin UTXO amounts', () async {
       final client = MockClient((request) async {
         expect(request.method, 'GET');
@@ -98,7 +137,24 @@ void main() {
       final result = await service.checkOne(btc);
       expect(result.status, BalanceCheckStatus.complete);
       expect(result.atomicAmount, BigInt.from(104000000));
+      expect(result.confirmedAtomicAmount, BigInt.from(100000000));
+      expect(result.pendingAtomicAmount, BigInt.from(4000000));
       expect(result.formattedAmount, '1.04');
+      service.close();
+    });
+
+    test('keeps negative mempool delta separate from confirmed Bitcoin balance', () async {
+      final client = MockClient((request) async => http.Response(jsonEncode({
+        'address': btc.address,
+        'chain_stats': {'funded_txo_sum': 90000000, 'spent_txo_sum': 10000000},
+        'mempool_stats': {'funded_txo_sum': 1000000, 'spent_txo_sum': 3000000},
+      }), 200));
+      final service = NativeBalanceCheckService(client: client);
+      final result = await service.checkOne(btc);
+      expect(result.status, BalanceCheckStatus.complete);
+      expect(result.confirmedAtomicAmount, BigInt.from(80000000));
+      expect(result.pendingAtomicAmount, BigInt.from(-2000000));
+      expect(result.atomicAmount, BigInt.from(78000000));
       service.close();
     });
 
@@ -158,21 +214,25 @@ void main() {
         if (body['method'] == 'eth_chainId') {
           return http.Response(jsonEncode({'jsonrpc': '2.0', 'id': 1, 'result': '0x1'}), 200);
         }
+        if (body['method'] == 'eth_getCode') {
+          expect(body['id'], 2);
+          return http.Response(jsonEncode({'jsonrpc': '2.0', 'id': 2, 'result': '0x60016000'}), 200);
+        }
         expect(body['method'], 'eth_call');
         final call = body['params'][0] as Map<String, dynamic>;
         expect(call['to'], WalletAddressDerivationService.ethereumUsdtContract);
-        if (body['id'] == 2) {
+        if (body['id'] == 3) {
           expect(call['data'], startsWith('0x70a08231'));
           expect(call['data'], endsWith(ethUsdt.queryAddressHex!));
           return http.Response(jsonEncode({
-            'jsonrpc': '2.0', 'id': 2,
+            'jsonrpc': '2.0', 'id': 3,
             'result': '0x${BigInt.from(12345678).toRadixString(16).padLeft(64, '0')}',
           }), 200);
         }
-        expect(body['id'], 3);
+        expect(body['id'], 4);
         expect(call['data'], '0x313ce567');
         return http.Response(jsonEncode({
-          'jsonrpc': '2.0', 'id': 3,
+          'jsonrpc': '2.0', 'id': 4,
           'result': '0x${BigInt.from(6).toRadixString(16).padLeft(64, '0')}',
         }), 200);
       });
@@ -185,6 +245,159 @@ void main() {
       service.close();
     });
 
+    test('checks official Ethereum USDC with its own contract and decimals', () async {
+      const usdc = DerivedWalletAddress(
+        network: 'Ethereum', asset: 'USDC', addressType: 'ERC-20',
+        derivationPath: "m/44'/60'/0'/0/0",
+        address: '0x9858EfFD232B4033E47d90003D41EC34EcaEda94',
+        tokenContractAddress:
+            WalletAddressDerivationService.ethereumUsdcContract,
+        queryAddressHex: '9858effd232b4033e47d90003d41ec34ecaeda94',
+      );
+      final client = MockClient((request) async {
+        final body = jsonDecode(request.body) as Map<String, dynamic>;
+        if (body['method'] == 'eth_chainId') {
+          return http.Response(jsonEncode({'jsonrpc': '2.0', 'id': 1, 'result': '0x1'}), 200);
+        }
+        if (body['method'] == 'eth_getCode') {
+          expect(body['params'][0], WalletAddressDerivationService.ethereumUsdcContract);
+          return http.Response(jsonEncode({'jsonrpc': '2.0', 'id': 2, 'result': '0x60016000'}), 200);
+        }
+        final call = body['params'][0] as Map<String, dynamic>;
+        expect(call['to'], WalletAddressDerivationService.ethereumUsdcContract);
+        if (body['id'] == 3) {
+          return http.Response(jsonEncode({
+            'jsonrpc': '2.0', 'id': 3,
+            'result': '0x${BigInt.from(2500000).toRadixString(16).padLeft(64, '0')}',
+          }), 200);
+        }
+        return http.Response(jsonEncode({
+          'jsonrpc': '2.0', 'id': 4,
+          'result': '0x${BigInt.from(6).toRadixString(16).padLeft(64, '0')}',
+        }), 200);
+      });
+      final service = NativeBalanceCheckService(client: client);
+      final result = await service.checkOne(usdc);
+      expect(result.status, BalanceCheckStatus.complete);
+      expect(result.asset, 'USDC');
+      expect(result.formattedAmount, '2.5');
+      service.close();
+    });
+
+
+    final evmTokens = <({String symbol, String contract, int decimals})>[
+      (
+        symbol: 'DAI',
+        contract: WalletAddressDerivationService.ethereumDaiContract,
+        decimals: 18,
+      ),
+      (
+        symbol: 'LINK',
+        contract: WalletAddressDerivationService.ethereumLinkContract,
+        decimals: 18,
+      ),
+      (
+        symbol: 'LEO',
+        contract: WalletAddressDerivationService.ethereumLeoContract,
+        decimals: 18,
+      ),
+      (
+        symbol: 'WBT',
+        contract: WalletAddressDerivationService.ethereumWbtContract,
+        decimals: 8,
+      ),
+    ];
+    for (final token in evmTokens) {
+      test('checks official Ethereum ${token.symbol} contract and decimals', () async {
+        final address = DerivedWalletAddress(
+          network: 'Ethereum',
+          asset: token.symbol,
+          addressType: 'ERC-20',
+          derivationPath: "m/44'/60'/0'/0/0",
+          address: eth.address,
+          tokenContractAddress: token.contract,
+          queryAddressHex: eth.address.substring(2).toLowerCase(),
+        );
+        final client = MockClient((request) async {
+          final body = jsonDecode(request.body) as Map<String, dynamic>;
+          if (body['method'] == 'eth_chainId') {
+            return http.Response(
+              jsonEncode({'jsonrpc': '2.0', 'id': 1, 'result': '0x1'}),
+              200,
+            );
+          }
+          if (body['method'] == 'eth_getCode') {
+            expect(body['params'][0], token.contract);
+            return http.Response(
+              jsonEncode({'jsonrpc': '2.0', 'id': 2, 'result': '0x60016000'}),
+              200,
+            );
+          }
+          expect(body['method'], 'eth_call');
+          final call = body['params'][0] as Map<String, dynamic>;
+          expect(call['to'], token.contract);
+          if (body['id'] == 3) {
+            expect(call['data'], endsWith(address.queryAddressHex!));
+            return http.Response(
+              jsonEncode({
+                'jsonrpc': '2.0',
+                'id': 3,
+                'result': '0x${BigInt.from(123).toRadixString(16).padLeft(64, '0')}',
+              }),
+              200,
+            );
+          }
+          expect(body['id'], 4);
+          return http.Response(
+            jsonEncode({
+              'jsonrpc': '2.0',
+              'id': 4,
+              'result': '0x${BigInt.from(token.decimals).toRadixString(16).padLeft(64, '0')}',
+            }),
+            200,
+          );
+        });
+        final service = NativeBalanceCheckService(client: client);
+        final result = await service.checkOne(address);
+        expect(result.status, BalanceCheckStatus.complete);
+        expect(result.asset, token.symbol);
+        expect(result.atomicAmount, BigInt.from(123));
+        expect(result.decimals, token.decimals);
+        service.close();
+      });
+    }
+
+    test('checks native HYPE on HyperEVM only after verifying chain ID 999', () async {
+      const hype = DerivedWalletAddress(
+        network: 'HyperEVM',
+        asset: 'HYPE',
+        addressType: 'EVM native',
+        derivationPath: "m/44'/60'/0'/0/0",
+        address: '0x9858EfFD232B4033E47d90003D41EC34EcaEda94',
+      );
+      final client = MockClient((request) async {
+        expect(request.url.host, 'rpc.hyperliquid.xyz');
+        final body = jsonDecode(request.body) as Map<String, dynamic>;
+        if (body['method'] == 'eth_chainId') {
+          return http.Response(
+            jsonEncode({'jsonrpc': '2.0', 'id': 1, 'result': '0x3e7'}),
+            200,
+          );
+        }
+        expect(body['method'], 'eth_getBalance');
+        return http.Response(
+          jsonEncode({'jsonrpc': '2.0', 'id': 2, 'result': '0x0'}),
+          200,
+        );
+      });
+      final service = NativeBalanceCheckService(client: client);
+      final result = await service.checkOne(hype);
+      expect(result.status, BalanceCheckStatus.complete);
+      expect(result.asset, 'HYPE');
+      expect(result.atomicAmount, BigInt.zero);
+      expect(result.decimals, 18);
+      service.close();
+    });
 
     test('does not label Binance-Peg BSC-USD as official Tether USDT', () async {
       const bscUsdt = DerivedWalletAddress(

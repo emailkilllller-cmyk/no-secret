@@ -1,10 +1,20 @@
 import 'dart:convert';
+import 'dart:io' show HttpDate;
 
 import 'package:http/http.dart' as http;
 
+import 'adaptive_rate_limiter.dart';
+import 'network_registry.dart';
 import 'wallet_address_derivation_service.dart';
 
 enum BalanceCheckStatus { complete, accountNotFound, failed }
+
+class ProviderHttpException implements Exception {
+  const ProviderHttpException(this.statusCode, {this.retryAfter});
+
+  final int statusCode;
+  final Duration? retryAfter;
+}
 
 class NativeBalanceResult {
   const NativeBalanceResult({
@@ -15,8 +25,13 @@ class NativeBalanceResult {
     required this.provider,
     required this.checkedAt,
     this.atomicAmount,
+    this.confirmedAtomicAmount,
+    this.pendingAtomicAmount,
     this.decimals,
     this.message,
+    this.retryAfter,
+    this.throttled = false,
+    this.forbidden = false,
   });
 
   final String network;
@@ -25,9 +40,17 @@ class NativeBalanceResult {
   final BalanceCheckStatus status;
   final String provider;
   final DateTime checkedAt;
+  /// Combined amount for compatibility with existing balance summaries.
   final BigInt? atomicAmount;
+  /// Confirmed UTXO balance for Bitcoin; null for other balance types.
+  final BigInt? confirmedAtomicAmount;
+  /// Net unconfirmed mempool delta for Bitcoin; may be negative.
+  final BigInt? pendingAtomicAmount;
   final int? decimals;
   final String? message;
+  final Duration? retryAfter;
+  final bool throttled;
+  final bool forbidden;
 
   String? get formattedAmount {
     final amount = atomicAmount;
@@ -46,22 +69,22 @@ class NativeBalanceResult {
 
 /// Manual, read-only balance checks.
 /// Only public addresses are sent to providers; this service has no mnemonic,
-/// seed, or private-key parameter. Native assets and official Tether USDt are
+/// seed, or private-key parameter. Native assets and registered tokens are
 /// queried independently so a native zero never implies a token zero.
 class NativeBalanceCheckService {
   NativeBalanceCheckService({
     http.Client? client,
     this.timeout = const Duration(seconds: 15),
     String? tronGridApiKey,
+    AdaptiveRateLimitStateStore? rateLimitStateStore,
   })  : _client = client ?? http.Client(),
         _ownsClient = client == null,
         _tronGridApiKey =
-            (tronGridApiKey ?? _buildTimeTronGridApiKey).trim();
+            (tronGridApiKey ?? _buildTimeTronGridApiKey).trim(),
+        _rateLimiter = AdaptiveRateLimiter(stateStore: rateLimitStateStore);
 
   static const String _buildTimeTronGridApiKey =
       String.fromEnvironment('TRONGRID_API_KEY');
-  static const String _ethereumUsdtContract =
-      WalletAddressDerivationService.ethereumUsdtContract;
   static const String _tronUsdtContract =
       WalletAddressDerivationService.tronUsdtContract;
 
@@ -69,11 +92,13 @@ class NativeBalanceCheckService {
   final bool _ownsClient;
   final String _tronGridApiKey;
   final Duration timeout;
+  final AdaptiveRateLimiter _rateLimiter;
   bool _closed = false;
 
   static final Uri _bitcoinApi = Uri.https('mempool.space', '/api/address');
   static final Uri _ethereumRpc = Uri.https('ethereum-rpc.publicnode.com', '/');
   static final Uri _bscRpc = Uri.https('bsc-rpc.publicnode.com', '/');
+  static final Uri _hyperEvmRpc = Uri.https('rpc.hyperliquid.xyz', '/evm');
   static final Uri _tronApi = Uri.https('api.trongrid.io', '/wallet/getaccount');
   static final Uri _tronConstantApi =
       Uri.https('api.trongrid.io', '/wallet/triggerconstantcontract');
@@ -87,13 +112,25 @@ class NativeBalanceCheckService {
     )? onResult,
   }) async {
     if (_closed) throw StateError('Balance service is closed.');
+    await _rateLimiter.initialize();
     final results = <NativeBalanceResult>[];
     // Deliberately sequential: no overlapping requests are issued by this
     // service. The optional callback lets the folder scanner persist each
     // finished address before moving on to the next one.
     for (var index = 0; index < addresses.length; index++) {
       final address = addresses[index];
-      final result = await checkOne(address);
+      final providerKey = _providerKey(address);
+      final NativeBalanceResult result;
+      if (_rateLimiter.isBlocked(providerKey)) {
+        result = _failed(
+          address,
+          'این ارائه‌دهنده پس از پاسخ 403 تا بررسی دسترسی متوقف مانده است.',
+          provider: providerKey,
+          forbidden: true,
+        );
+      } else {
+        result = await checkOne(address);
+      }
       results.add(result);
       if (onResult != null) await onResult(address, result);
       onProgress?.call(index + 1, addresses.length);
@@ -103,10 +140,22 @@ class NativeBalanceCheckService {
 
   Future<NativeBalanceResult> checkOne(DerivedWalletAddress address) async {
     if (_closed) throw StateError('Balance service is closed.');
+    await _rateLimiter.initialize();
+    final providerKey = _providerKey(address);
+    if (_rateLimiter.isBlocked(providerKey)) {
+      return _failed(
+        address,
+        'این ارائه‌دهنده قبلاً پاسخ 403 داده و تا بررسی دسترسی متوقف مانده است.',
+        provider: providerKey,
+        forbidden: true,
+      );
+    }
     try {
+      if (address.tokenContractAddress != null && address.network == 'Ethereum') {
+        return await _checkEthereumToken(address);
+      }
       if (address.asset == 'USDT') {
         return switch (address.network) {
-          'Ethereum' => await _checkEthereumUsdt(address),
           'TRON' => await _checkTronUsdt(address),
           _ => _failed(
               address,
@@ -128,24 +177,52 @@ class NativeBalanceCheckService {
             provider: 'PublicNode BSC',
             expectedChainId: 56,
           ),
+        'HyperEVM' => await _checkEvm(
+            address,
+            rpc: _hyperEvmRpc,
+            provider: 'Hyperliquid HyperEVM',
+            expectedChainId: 999,
+          ),
         'TRON' => await _checkTron(address),
         _ => _failed(address, 'این شبکه در بررسی موجودی این نسخه پشتیبانی نمی‌شود.'),
       };
+    } on ProviderHttpException catch (error) {
+      return _failed(
+        address,
+        'ارائه‌دهنده پاسخ HTTP ${error.statusCode} داد؛ موجودی نامشخص است.',
+        provider: _providerKey(address),
+        retryAfter: error.retryAfter,
+        throttled: error.statusCode == 429,
+        forbidden: error.statusCode == 403,
+      );
     } on FormatException {
-      return _failed(address, 'پاسخ سرویس معتبر نبود؛ موجودی نامشخص است.');
+      final providerKey = _providerKey(address);
+      await _rateLimiter.recordFailure(providerKey);
+      return _failed(
+        address,
+        'پاسخ سرویس معتبر نبود؛ موجودی نامشخص است.',
+        provider: providerKey,
+      );
     } on Object {
-      return _failed(address, 'ارتباط با سرویس برقرار نشد؛ موجودی نامشخص است.');
+      return _failed(
+        address,
+        'ارتباط با سرویس برقرار نشد؛ موجودی نامشخص است.',
+        provider: _providerKey(address),
+      );
     }
   }
 
   Future<NativeBalanceResult> _checkBitcoin(DerivedWalletAddress address) async {
     final uri = _bitcoinApi.replace(path: '${_bitcoinApi.path}/${address.address}');
-    final response = await _client.get(uri).timeout(timeout);
+    final response = await _providerGet('mempool.space', uri);
     if (response.statusCode != 200) {
       return _failed(
         address,
         'سرویس بیت‌کوین پاسخ ${response.statusCode} داد.',
         provider: 'mempool.space',
+        retryAfter: _retryAfter(response.headers),
+        throttled: response.statusCode == 429,
+        forbidden: response.statusCode == 403,
       );
     }
     final data = _decodeObject(response.body);
@@ -170,8 +247,12 @@ class NativeBalanceCheckService {
         provider: 'mempool.space',
       );
     }
-    final satoshis = chainFunded - chainSpent + mempoolFunded - mempoolSpent;
-    if (satoshis.isNegative) {
+    final confirmedSatoshis = chainFunded - chainSpent;
+    final pendingSatoshis = mempoolFunded - mempoolSpent;
+    final totalSatoshis = confirmedSatoshis + pendingSatoshis;
+    // A mempool delta may be negative when an unconfirmed spend consumes
+    // confirmed UTXOs. Confirmed balance and final total must not be negative.
+    if (confirmedSatoshis.isNegative || totalSatoshis.isNegative) {
       return _failed(
         address,
         'مقدار پاسخ بیت‌کوین نامعتبر است.',
@@ -185,7 +266,9 @@ class NativeBalanceCheckService {
       status: BalanceCheckStatus.complete,
       provider: 'mempool.space',
       checkedAt: DateTime.now().toUtc(),
-      atomicAmount: satoshis,
+      atomicAmount: totalSatoshis,
+      confirmedAtomicAmount: confirmedSatoshis,
+      pendingAtomicAmount: pendingSatoshis,
       decimals: 8,
     );
   }
@@ -235,19 +318,31 @@ class NativeBalanceCheckService {
     );
   }
 
-  Future<NativeBalanceResult> _checkEthereumUsdt(
+  Future<NativeBalanceResult> _checkEthereumToken(
     DerivedWalletAddress address,
   ) async {
+    final definition = NetworkRegistry.find(
+      network: address.network,
+      asset: address.asset,
+      contractAddress: address.tokenContractAddress,
+    );
+    final contract = address.tokenContractAddress;
+    final expectedDecimals = definition?.decimals ?? -1;
     if (!_isValidEvmAddress(address.address) ||
-        address.tokenContractAddress?.toLowerCase() !=
-            _ethereumUsdtContract.toLowerCase() ||
+        definition == null ||
+        !definition.scanReady ||
+        contract == null ||
+        !_isValidEvmAddress(contract) ||
+        expectedDecimals < 0 ||
         address.queryAddressHex?.toLowerCase() !=
             address.address.substring(2).toLowerCase()) {
-      return _failed(address, 'آدرس کیف پول یا قرارداد رسمی USDT معتبر نیست.');
+      return _failed(address, 'آدرس کیف پول یا قرارداد رسمی توکن معتبر نیست.');
     }
 
+    final rpc = _ethereumRpc;
+    final provider = 'PublicNode Ethereum · ${address.asset}';
     final chainResult = await _evmRpcResult(
-      rpc: _ethereumRpc,
+      rpc: rpc,
       id: 1,
       method: 'eth_chainId',
       params: const [],
@@ -255,18 +350,33 @@ class NativeBalanceCheckService {
     if (_hexToBigInt(chainResult) != BigInt.one) {
       return _failed(
         address,
-        'RPC به شبکه اصلی اتریوم متصل نیست؛ موجودی USDT نامشخص است.',
-        provider: 'PublicNode Ethereum · USDT',
+        'RPC به شبکه اصلی اتریوم متصل نیست؛ موجودی نامشخص است.',
+        provider: provider,
+      );
+    }
+
+    final code = await _evmRpcResult(
+      rpc: rpc,
+      id: 2,
+      method: 'eth_getCode',
+      params: [contract, 'latest'],
+    );
+    if (code is! String || !RegExp(r'^0x[0-9a-fA-F]+$').hasMatch(code) ||
+        code == '0x' || code == '0x0') {
+      return _failed(
+        address,
+        'روی آدرس قرارداد انتخاب‌شده کد قرارداد تأیید نشد.',
+        provider: provider,
       );
     }
 
     final balanceData = '0x70a08231${address.queryAddressHex!.padLeft(64, '0')}';
     final rawBalance = await _evmRpcResult(
-      rpc: _ethereumRpc,
-      id: 2,
+      rpc: rpc,
+      id: 3,
       method: 'eth_call',
       params: [
-        {'to': _ethereumUsdtContract, 'data': balanceData},
+        {'to': contract, 'data': balanceData},
         'latest',
       ],
     );
@@ -274,35 +384,35 @@ class NativeBalanceCheckService {
     if (tokenBalance == null || tokenBalance.isNegative) {
       return _failed(
         address,
-        'پاسخ قرارداد balanceOf معتبر نبود؛ موجودی USDT نامشخص است.',
-        provider: 'PublicNode Ethereum · USDT',
+        'پاسخ قرارداد balanceOf معتبر نبود؛ موجودی نامشخص است.',
+        provider: provider,
       );
     }
 
     final rawDecimals = await _evmRpcResult(
-      rpc: _ethereumRpc,
-      id: 3,
+      rpc: rpc,
+      id: 4,
       method: 'eth_call',
       params: [
-        {'to': _ethereumUsdtContract, 'data': '0x313ce567'},
+        {'to': contract, 'data': '0x313ce567'},
         'latest',
       ],
     );
     final decimalsValue = _hexToBigInt(rawDecimals, requireWord: true);
-    if (decimalsValue != BigInt.from(6)) {
+    if (decimalsValue != BigInt.from(expectedDecimals)) {
       return _failed(
         address,
-        'دقت اعشار قرارداد با مشخصات رسمی USDT مطابقت ندارد.',
-        provider: 'PublicNode Ethereum · USDT',
+        'دقت اعشار قرارداد با مشخصات ثبت‌شده ${address.asset} مطابقت ندارد.',
+        provider: provider,
       );
     }
 
     return NativeBalanceResult(
       network: address.network,
-      asset: 'USDT',
+      asset: address.asset,
       address: address.address,
       status: BalanceCheckStatus.complete,
-      provider: 'PublicNode Ethereum · Tether ERC-20',
+      provider: provider,
       checkedAt: DateTime.now().toUtc(),
       atomicAmount: tokenBalance,
       decimals: decimalsValue!.toInt(),
@@ -317,16 +427,20 @@ class NativeBalanceCheckService {
         provider: 'TronGrid',
       );
     }
-    final response = await _client.post(
+    final response = await _providerPost(
+      'trongrid',
       _tronApi,
       headers: _tronGridHeaders,
       body: jsonEncode({'address': address.address, 'visible': true}),
-    ).timeout(timeout);
+    );
     if (response.statusCode != 200) {
       return _failed(
         address,
         'TronGrid پاسخ ${response.statusCode} داد؛ موجودی نامشخص است.',
         provider: 'TronGrid',
+        retryAfter: _retryAfter(response.headers),
+        throttled: response.statusCode == 429,
+        forbidden: response.statusCode == 403,
       );
     }
     final data = _decodeObject(response.body);
@@ -430,12 +544,18 @@ class NativeBalanceCheckService {
     };
     if (parameter != null) body['parameter'] = parameter;
 
-    final response = await _client.post(
+    final response = await _providerPost(
+      'trongrid',
       _tronConstantApi,
       headers: _tronGridHeaders,
       body: jsonEncode(body),
-    ).timeout(timeout);
-    if (response.statusCode != 200) return null;
+    );
+    if (response.statusCode != 200) {
+      throw ProviderHttpException(
+        response.statusCode,
+        retryAfter: _retryAfter(response.headers),
+      );
+    }
     final data = _decodeObject(response.body);
     final callStatus = _object(data['result']);
     if (callStatus['result'] != true) return null;
@@ -480,13 +600,64 @@ class NativeBalanceCheckService {
         'TRON-PRO-API-KEY': _tronGridApiKey,
       };
 
+  Future<http.Response> _providerGet(String provider, Uri uri) =>
+      _sendProviderRequest(provider, () => _client.get(uri));
+
+  Future<http.Response> _providerPost(
+    String provider,
+    Uri uri, {
+    Map<String, String>? headers,
+    Object? body,
+  }) =>
+      _sendProviderRequest(
+        provider,
+        () => _client.post(uri, headers: headers, body: body),
+      );
+
+  Future<http.Response> _sendProviderRequest(
+    String provider,
+    Future<http.Response> Function() send,
+  ) async {
+    if (_rateLimiter.isBlocked(provider)) {
+      throw const ProviderHttpException(403);
+    }
+    await _rateLimiter.waitTurn(provider);
+    try {
+      final response = await send().timeout(timeout);
+      if (response.statusCode == 200) {
+        await _rateLimiter.recordSuccess(provider);
+      } else {
+        await _rateLimiter.recordFailure(
+          provider,
+          throttled: response.statusCode == 429,
+          retryAfter: _retryAfter(response.headers),
+        );
+        if (response.statusCode == 403) {
+          await _rateLimiter.blockProvider(provider);
+        }
+      }
+      return response;
+    } on Object {
+      await _rateLimiter.recordFailure(provider);
+      rethrow;
+    }
+  }
+
+  String _providerKeyForRpc(Uri rpc) => switch (rpc.host) {
+        'ethereum-rpc.publicnode.com' => 'ethereum-rpc',
+        'bsc-rpc.publicnode.com' => 'bsc-rpc',
+        'rpc.hyperliquid.xyz' => 'hyperliquid-hyperevm-rpc',
+        _ => rpc.host,
+      };
+
   Future<Object?> _evmRpcResult({
     required Uri rpc,
     required int id,
     required String method,
     required List<Object?> params,
   }) async {
-    final response = await _client.post(
+    final response = await _providerPost(
+      _providerKeyForRpc(rpc),
       rpc,
       headers: const {'content-type': 'application/json'},
       body: jsonEncode({
@@ -495,9 +666,12 @@ class NativeBalanceCheckService {
         'method': method,
         'params': params,
       }),
-    ).timeout(timeout);
+    );
     if (response.statusCode != 200) {
-      throw StateError('RPC HTTP ${response.statusCode}');
+      throw ProviderHttpException(
+        response.statusCode,
+        retryAfter: _retryAfter(response.headers),
+      );
     }
     final data = _decodeObject(response.body);
     if (data['jsonrpc'] != '2.0' || data['id'] != id || data.containsKey('error')) {
@@ -522,6 +696,9 @@ class NativeBalanceCheckService {
     DerivedWalletAddress address,
     String message, {
     String provider = 'نامشخص',
+    Duration? retryAfter,
+    bool throttled = false,
+    bool forbidden = false,
   }) => NativeBalanceResult(
         network: address.network,
         asset: address.asset,
@@ -530,7 +707,38 @@ class NativeBalanceCheckService {
         provider: provider,
         checkedAt: DateTime.now().toUtc(),
         message: message,
+        retryAfter: retryAfter,
+        throttled: throttled,
+        forbidden: forbidden,
       );
+
+  String _providerKey(DerivedWalletAddress address) => switch (address.network) {
+        'Bitcoin' => 'mempool.space',
+        'Ethereum' => 'ethereum-rpc',
+        'BNB Smart Chain' => 'bsc-rpc',
+        'HyperEVM' => 'hyperliquid-hyperevm-rpc',
+        'TRON' => 'trongrid',
+        _ => 'unsupported:${address.network}',
+      };
+
+  Duration? _retryAfter(Map<String, String> headers) {
+    final value = headers['retry-after']?.trim();
+    if (value == null || value.isEmpty) return null;
+    final seconds = int.tryParse(value);
+    if (seconds != null && seconds >= 0) {
+      return Duration(seconds: seconds);
+    }
+    DateTime? date = DateTime.tryParse(value)?.toUtc();
+    if (date == null) {
+      try {
+        date = HttpDate.parse(value).toUtc();
+      } on FormatException {
+        return null;
+      }
+    }
+    final delay = date.difference(DateTime.now().toUtc());
+    return delay.isNegative ? Duration.zero : delay;
+  }
 
   Map<String, dynamic> _decodeObject(String body) {
     final decoded = jsonDecode(body);
@@ -548,6 +756,11 @@ class NativeBalanceCheckService {
     if (value is String) return BigInt.tryParse(value);
     return null;
   }
+
+  /// Clears a persisted provider pause only after the user has reviewed and
+  /// corrected the provider's access configuration.
+  Future<void> resetProviderAccess(String provider) =>
+      _rateLimiter.resetProvider(provider);
 
   void close() {
     if (_closed) return;

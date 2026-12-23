@@ -12,7 +12,7 @@ class NoSecretDatabase {
       NoSecretDatabase._(databasePath);
 
   static final NoSecretDatabase instance = NoSecretDatabase._();
-  static const int schemaVersion = 4;
+  static const int schemaVersion = 7;
 
   final String? _databasePath;
   Database? _database;
@@ -58,6 +58,254 @@ class NoSecretDatabase {
     }
     if (oldVersion < 4 && newVersion >= 4) {
       await _createPhraseBalanceScanTables(db);
+    }
+    if (oldVersion < 5 && newVersion >= 5) {
+      await _upgradePhraseBalanceScanIdentity(db);
+    }
+    if (oldVersion < 6 && newVersion >= 6) {
+      await _upgradePhraseBalanceScanPlan(db);
+    }
+    if (oldVersion < 7 && newVersion >= 7) {
+      await _upgradeStage921(db);
+    }
+  }
+
+  Future<void> _upgradePhraseBalanceScanIdentity(Database db) async {
+    // Keep every prior result. New columns make the chain, token contract and
+    // derivation profile explicit so same-symbol assets cannot overwrite one
+    // another when more networks are added.
+    if (!await _hasColumn(db, 'phrase_balance_scan_results', 'network_id')) {
+      await db.execute(
+        "ALTER TABLE phrase_balance_scan_results ADD COLUMN network_id TEXT NOT NULL DEFAULT ''",
+      );
+    }
+    if (!await _hasColumn(db, 'phrase_balance_scan_results', 'asset_id')) {
+      await db.execute(
+        "ALTER TABLE phrase_balance_scan_results ADD COLUMN asset_id TEXT NOT NULL DEFAULT ''",
+      );
+    }
+    if (!await _hasColumn(db, 'phrase_balance_scan_results', 'derivation_profile')) {
+      await db.execute(
+        "ALTER TABLE phrase_balance_scan_results ADD COLUMN derivation_profile TEXT NOT NULL DEFAULT ''",
+      );
+    }
+
+    await db.execute('''
+      UPDATE phrase_balance_scan_results
+      SET network_id = CASE network
+        WHEN 'Bitcoin' THEN 'bip122:000000000019d6689c085ae165831e93'
+        WHEN 'Ethereum' THEN 'eip155:1'
+        WHEN 'BNB Smart Chain' THEN 'eip155:56'
+        WHEN 'TRON' THEN 'tron:mainnet'
+        WHEN 'HyperEVM' THEN 'eip155:999'
+        WHEN 'HyperCore' THEN 'hyperliquid:core'
+        WHEN 'Solana' THEN 'solana:mainnet'
+        WHEN 'XRP Ledger' THEN 'xrpl:mainnet'
+        WHEN 'Zcash' THEN 'zcash:mainnet'
+        WHEN 'Dogecoin' THEN 'doge:mainnet'
+        WHEN 'Bitcoin Cash' THEN 'bch:mainnet'
+        WHEN 'Litecoin' THEN 'ltc:mainnet'
+        WHEN 'Cardano' THEN 'cardano:mainnet'
+        WHEN 'Stellar' THEN 'stellar:public'
+        WHEN 'NEAR' THEN 'near:mainnet'
+        ELSE 'unknown:' || lower(replace(network, ' ', '-'))
+      END
+      WHERE network_id = ''
+    ''');
+    await db.execute('''
+      UPDATE phrase_balance_scan_results
+      SET asset_id = CASE
+        WHEN token_contract_address IS NOT NULL AND token_contract_address <> ''
+          THEN 'token:' || CASE
+            WHEN network = 'Ethereum' THEN lower(token_contract_address)
+            ELSE token_contract_address
+          END
+        ELSE 'native:' || asset
+      END
+      WHERE asset_id = ''
+    ''');
+    await db.execute('''
+      UPDATE phrase_balance_scan_results
+      SET derivation_profile = CASE
+        WHEN instr(derivation_path, char(39) || '/0/') > 0
+          THEN substr(derivation_path, 1,
+            instr(derivation_path, char(39) || '/0/'))
+        ELSE derivation_path
+      END
+      WHERE derivation_profile = ''
+    ''');
+
+    await db.execute(
+      'DROP INDEX IF EXISTS idx_phrase_balance_result_identity',
+    );
+    await db.execute('''
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_phrase_balance_result_identity_v5
+      ON phrase_balance_scan_results(
+        phrase_record_id, network_id, asset_id, derivation_profile,
+        derivation_path, public_address
+      )
+    ''');
+  }
+
+
+  Future<void> _upgradeStage921(Database db) async {
+    await _createProviderRateLimitTable(db);
+
+    if (!await _hasColumn(
+      db,
+      'phrase_balance_scan_results',
+      'confirmed_atomic_amount',
+    )) {
+      await db.execute(
+        'ALTER TABLE phrase_balance_scan_results '
+        'ADD COLUMN confirmed_atomic_amount TEXT',
+      );
+    }
+    if (!await _hasColumn(
+      db,
+      'phrase_balance_scan_results',
+      'pending_atomic_amount',
+    )) {
+      await db.execute(
+        'ALTER TABLE phrase_balance_scan_results '
+        'ADD COLUMN pending_atomic_amount TEXT',
+      );
+    }
+
+    // v6 derived a profile-like value from a path prefix. In particular,
+    // Ethereum paths were stored as m/44'/60'/0', whereas runtime addresses
+    // need the stable profile ID BIP44-60. Canonicalise known supported paths.
+    // Unknown paths are left untouched rather than guessed.
+    final rows = await db.query(
+      'phrase_balance_scan_results',
+      columns: [
+        'id', 'phrase_record_id', 'network_id', 'asset_id',
+        'network', 'derivation_path', 'derivation_profile',
+        'public_address', 'result_status',
+      ],
+    );
+    final groups = <String, List<Map<String, Object?>>>{};
+    final canonicalById = <String, String>{};
+    for (final row in rows) {
+      final profile = _canonicalProfileForLegacyRow(
+        row['network'] as String? ?? '',
+        row['derivation_path'] as String? ?? '',
+      );
+      if (profile == null) continue;
+      final id = row['id'] as String;
+      canonicalById[id] = profile;
+      final key = <String>[
+        row['phrase_record_id'] as String? ?? '',
+        row['network_id'] as String? ?? '',
+        row['asset_id'] as String? ?? '',
+        profile,
+        row['derivation_path'] as String? ?? '',
+        row['public_address'] as String? ?? '',
+      ].join('\u001f');
+      groups.putIfAbsent(key, () => <Map<String, Object?>>[]).add(row);
+    }
+
+    for (final group in groups.values) {
+      if (group.length == 1) {
+        final row = group.single;
+        final id = row['id'] as String;
+        final profile = canonicalById[id]!;
+        if (row['derivation_profile'] != profile) {
+          await db.update(
+            'phrase_balance_scan_results',
+            {'derivation_profile': profile},
+            where: 'id = ?',
+            whereArgs: [id],
+          );
+        }
+        continue;
+      }
+
+      // Preserve duplicate historical rows without violating the existing
+      // unique identity index. Prefer an already-canonical row, otherwise a
+      // successful final response, and retain all other rows under an
+      // explicit legacy identity for audit.
+      group.sort((a, b) {
+        final aCanonical = a['derivation_profile'] == canonicalById[a['id']];
+        final bCanonical = b['derivation_profile'] == canonicalById[b['id']];
+        if (aCanonical != bCanonical) return aCanonical ? -1 : 1;
+        final aComplete = a['result_status'] == 'complete' ||
+            a['result_status'] == 'accountNotFound';
+        final bComplete = b['result_status'] == 'complete' ||
+            b['result_status'] == 'accountNotFound';
+        if (aComplete != bComplete) return aComplete ? -1 : 1;
+        return (a['id'] as String).compareTo(b['id'] as String);
+      });
+      final canonicalRow = group.first;
+      final canonicalId = canonicalRow['id'] as String;
+      final canonicalProfile = canonicalById[canonicalId]!;
+      if (canonicalRow['derivation_profile'] != canonicalProfile) {
+        await db.update(
+          'phrase_balance_scan_results',
+          {'derivation_profile': canonicalProfile},
+          where: 'id = ?',
+          whereArgs: [canonicalId],
+        );
+      }
+      for (final row in group.skip(1)) {
+        final id = row['id'] as String;
+        await db.update(
+          'phrase_balance_scan_results',
+          {'derivation_profile': 'legacy-duplicate:$id'},
+          where: 'id = ?',
+          whereArgs: [id],
+        );
+      }
+    }
+  }
+
+  String? _canonicalProfileForLegacyRow(String network, String path) {
+    final bitcoin = RegExp(r"^m/(44|49|84)'/0'/[0-9]+'/0/[0-9]+$")
+        .firstMatch(path);
+    if (network == 'Bitcoin' && bitcoin != null) {
+      return 'BIP${bitcoin.group(1)}-0';
+    }
+    if (network == 'Ethereum' ||
+        network == 'BNB Smart Chain' ||
+        network == 'HyperEVM') {
+      if (RegExp(r"^m/44'/60'/[0-9]+'/0/[0-9]+$").hasMatch(path)) {
+        return 'BIP44-60';
+      }
+    }
+    if (network == 'TRON' &&
+        RegExp(r"^m/44'/195'/[0-9]+'/0/[0-9]+$").hasMatch(path)) {
+      return 'BIP44-195';
+    }
+    return null;
+  }
+
+  Future<void> _createProviderRateLimitTable(DatabaseExecutor db) async {
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS provider_rate_limit_state (
+        provider TEXT PRIMARY KEY,
+        interval_ms INTEGER NOT NULL,
+        next_allowed_at TEXT,
+        blocked INTEGER NOT NULL DEFAULT 0 CHECK(blocked IN (0, 1)),
+        updated_at TEXT NOT NULL
+      )
+    ''');
+  }
+
+  Future<void> _upgradePhraseBalanceScanPlan(Database db) async {
+    // The cursor is meaningful only for the exact set of addresses that was
+    // scanned. The repository compares this marker with the current registry
+    // and rewinds to phrase 1 on the first open after a scan-plan change. This
+    // migration deliberately preserves every saved result row.
+    await _createPhraseBalanceScanTables(db);
+    if (!await _hasColumn(
+      db,
+      'phrase_balance_scan_runs',
+      'scan_plan_version',
+    )) {
+      await db.execute(
+        "ALTER TABLE phrase_balance_scan_runs "
+        "ADD COLUMN scan_plan_version TEXT NOT NULL DEFAULT ''",
+      );
     }
   }
 
@@ -388,6 +636,7 @@ class NoSecretDatabase {
     );
 
     await _createPhraseBalanceScanTables(db);
+    await _createProviderRateLimitTable(db);
     await _applyV2Guards(db);
   }
 
@@ -403,6 +652,7 @@ class NoSecretDatabase {
         started_at TEXT,
         updated_at TEXT NOT NULL,
         finished_at TEXT,
+        scan_plan_version TEXT NOT NULL DEFAULT '',
         FOREIGN KEY(batch_id) REFERENCES generated_batches(id) ON DELETE CASCADE
       )
     ''');
@@ -412,6 +662,9 @@ class NoSecretDatabase {
         batch_id INTEGER NOT NULL,
         phrase_record_id TEXT NOT NULL,
         phrase_number INTEGER NOT NULL,
+        network_id TEXT NOT NULL DEFAULT '',
+        asset_id TEXT NOT NULL DEFAULT '',
+        derivation_profile TEXT NOT NULL DEFAULT '',
         network TEXT NOT NULL,
         asset TEXT NOT NULL,
         address_type TEXT NOT NULL,
@@ -422,14 +675,17 @@ class NoSecretDatabase {
         provider TEXT NOT NULL,
         checked_at TEXT NOT NULL,
         atomic_amount TEXT,
+        confirmed_atomic_amount TEXT,
+        pending_atomic_amount TEXT,
         decimals INTEGER,
         message TEXT
       )
     ''');
     await db.execute('''
-      CREATE UNIQUE INDEX IF NOT EXISTS idx_phrase_balance_result_identity
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_phrase_balance_result_identity_v5
       ON phrase_balance_scan_results(
-        phrase_record_id, network, asset, public_address
+        phrase_record_id, network_id, asset_id, derivation_profile,
+        derivation_path, public_address
       )
     ''');
     await db.execute('''
