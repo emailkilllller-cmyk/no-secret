@@ -6,7 +6,6 @@ import 'package:no_secret/data/phrase_balance_scan_repository.dart';
 import 'package:no_secret/security/native_balance_check_service.dart';
 import 'package:no_secret/security/wallet_address_derivation_service.dart';
 import 'package:path/path.dart' as p;
-import 'package:sqflite/sqflite.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 void main() {

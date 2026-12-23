@@ -25,13 +25,28 @@ abstract interface class AdaptiveRateLimitStateStore {
 /// Conservative per-provider pacing. Requests are still issued sequentially
 /// by NativeBalanceCheckService; this class never rotates providers or keys.
 class AdaptiveRateLimiter {
-  AdaptiveRateLimiter({
-    this.initialInterval = const Duration(seconds: 1),
-    this.minimumInterval = const Duration(milliseconds: 500),
-    this.maximumInterval = const Duration(seconds: 30),
-    this.successStep = const Duration(milliseconds: 50),
+  factory AdaptiveRateLimiter({
+    Duration initialInterval = const Duration(seconds: 1),
+    Duration minimumInterval = const Duration(milliseconds: 500),
+    Duration maximumInterval = const Duration(seconds: 30),
+    Duration successStep = const Duration(milliseconds: 50),
     AdaptiveRateLimitStateStore? stateStore,
-  })  : _stateStore = stateStore {
+  }) =>
+      AdaptiveRateLimiter._(
+        initialInterval: initialInterval,
+        minimumInterval: minimumInterval,
+        maximumInterval: maximumInterval,
+        successStep: successStep,
+        _stateStore: stateStore,
+      );
+
+  AdaptiveRateLimiter._({
+    required this.initialInterval,
+    required this.minimumInterval,
+    required this.maximumInterval,
+    required this.successStep,
+    this._stateStore,
+  }) {
     if (minimumInterval > initialInterval || initialInterval > maximumInterval) {
       throw ArgumentError('Rate limiter intervals are inconsistent.');
     }

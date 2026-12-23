@@ -5,7 +5,6 @@ import 'package:no_secret/data/no_secret_database.dart';
 import 'package:no_secret/data/provider_rate_limit_repository.dart';
 import 'package:no_secret/security/adaptive_rate_limiter.dart';
 import 'package:path/path.dart' as p;
-import 'package:sqflite/sqflite.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 void main() {
