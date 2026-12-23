@@ -39,6 +39,8 @@ def verify_source(root: Path, android_dir: Path) -> None:
     db_path = root / 'lib/data/no_secret_database.dart'
     repo_path = root / 'lib/data/phrase_balance_scan_repository.dart'
     host_script_path = root / 'tool/prepare_android_host.sh'
+    gradle_patcher_path = root / 'tool/patch_android_gradle.py'
+    gradle_patcher_test_path = root / 'tool/test_patch_android_gradle.py'
     migration_test_path = root / 'test/database_migration_test.dart'
     repository_test_path = root / 'test/phrase_balance_scan_repository_test.dart'
     service_test_path = root / 'test/android_foreground_scan_service_test.dart'
@@ -52,7 +54,8 @@ def verify_source(root: Path, android_dir: Path) -> None:
     for path in (
         manifest_path, main_activity_path, service_path, receiver_path,
         contract_path, bridge_path, page_path, db_path, repo_path,
-        host_script_path, migration_test_path, repository_test_path, service_test_path,
+        host_script_path, gradle_patcher_path, gradle_patcher_test_path,
+        migration_test_path, repository_test_path, service_test_path,
         limiter_path, provider_repo_path, balance_service_path, derivation_path,
         provider_repo_test_path, profile_migration_test_path,
     ):
@@ -170,10 +173,18 @@ def verify_source(root: Path, android_dir: Path) -> None:
     require('stopForeground(STOP_FOREGROUND_REMOVE)' in service_text and 'stopSelf(startId)' in service_text, 'service lifecycle releases foreground state on teardown and timeout')
 
     host_script = host_script_path.read_text()
-    require('maxOf(flutter.compileSdkVersion, 35)' in host_script, 'CI host generator enforces compileSdk API 35 floor')
-    require('8, 6, 0' in host_script and 'Android Gradle Plugin' in host_script, 'CI host generator checks AGP API 35 baseline')
+    gradle_patcher = gradle_patcher_path.read_text()
+    gradle_patcher_test = gradle_patcher_test_path.read_text()
+    require('python3 tool/test_patch_android_gradle.py' in host_script, 'CI runs Gradle-template patcher regression tests before host generation')
+    require('python3 tool/patch_android_gradle.py' in host_script, 'CI uses the standalone Gradle-template patcher')
+    require('maxOf(flutter.compileSdkVersion, 35)' in gradle_patcher, 'CI host generator enforces compileSdk API 35 floor')
+    require('8, 6, 0' in gradle_patcher and 'Android Gradle Plugin' in gradle_patcher, 'CI host generator checks AGP API 35 baseline')
+    require("text = text.rstrip() + '\\n\\n' + toolchain_check + '\\n'" in gradle_patcher, 'toolchain guard is appended at script scope, not inserted into dependencies')
+    require("anchor = 'dependencies {\\n'" not in gradle_patcher, 'Gradle patcher does not depend on a fragile dependencies anchor')
     for required in ('9.4.0', '9.3.1', '9.1.1', '8.13.0', '8.9.1', '8.6.0', '9.6.0', '9.5.0', '9.3.1', '8.13.0', '8.11.1', '8.7'):
-        require(f'"{required}"' in host_script, f'CI Gradle guard includes Android toolchain compatibility ({required})')
+        require(f'\"{required}\"' in gradle_patcher, f'CI Gradle guard includes Android toolchain compatibility ({required})')
+    for case in ('standard Flutter template', 'multiple dependencies / indented template', 'template without dependencies block', 'numeric compileSdk template'):
+        require(case in gradle_patcher_test, f'Gradle patcher regression fixture exists: {case}')
 
 
 def verify_gradle(android_dir: Path) -> None:
