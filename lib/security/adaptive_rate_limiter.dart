@@ -45,8 +45,8 @@ class AdaptiveRateLimiter {
     required this.minimumInterval,
     required this.maximumInterval,
     required this.successStep,
-    this._stateStore,
-  }) {
+    AdaptiveRateLimitStateStore? stateStore,
+  }) : _stateStore = stateStore {
     if (minimumInterval > initialInterval || initialInterval > maximumInterval) {
       throw ArgumentError('Rate limiter intervals are inconsistent.');
     }
