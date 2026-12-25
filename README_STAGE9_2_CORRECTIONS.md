@@ -4,12 +4,23 @@ This update corrects two blockers found while reviewing the Stage 9 + 9.1 patch.
 
 ## FlutterEngine / Dart startup
 
-`MainActivity` provides a cached engine. Host-provided engines do not automatically
-start Dart. The Activity now registers the scan MethodChannel first, configures the
-same initial route behavior as `FlutterActivity`, and invokes the selected Dart
-entrypoint with its library URI and arguments. Startup is guarded by a synchronized
-per-engine set and `DartExecutor.isExecutingDart`, so Activity recreation does not
-execute `main()` a second time. The engine remains cached and survives Activity detach.
+`MainActivity` provides a process-cached `FlutterEngine` and keeps it alive when
+its Activity detaches. It configures the native scan `MethodChannel` in
+`configureFlutterEngine()`, but deliberately does not execute Dart there.
+
+Dart startup is delegated to FlutterActivity's lifecycle delegate. For a
+host-provided engine, the delegate starts Dart from its normal `onStart()` path
+only when the engine is not already executing. The embedding also applies the
+nullable default app-bundle-path fallback and sets the initial route before
+starting Dart. This avoids the previous unsafe call to
+`getAppBundlePath().takeIf { ... }`, which could dereference the null value that
+Flutter returns when no custom bundle path is configured, and removes duplicate
+custom lifecycle/entrypoint bookkeeping from `MainActivity`.
+
+The `FlutterEngine` remains in `FlutterEngineCache` and
+`shouldDestroyEngineWithHost()` remains false, so Activity recreation can attach
+to the process-cached engine without starting a second Dart entrypoint. The
+standard `FlutterEngine(Context)` constructor automatically registers plugins.
 
 ## Scan-plan cursor migration
 
@@ -42,7 +53,8 @@ The test sources now cover:
 - static checks for the native notification receiver, foreground-service teardown,
   Android 15 timeout handling, and app lifecycle behavior.
 
-`tool/verify_android_host.py` statically checks the Manifest, one-time Dart startup,
+`tool/verify_android_host.py` statically checks the Manifest, FlutterActivity-managed
+Dart startup (and guards against reintroducing manual entrypoint execution),
 MethodChannel agreement, foreground-service and pause receiver wiring, lifecycle
 policy, scan-plan migration wiring, and Gradle SDK guard.
 

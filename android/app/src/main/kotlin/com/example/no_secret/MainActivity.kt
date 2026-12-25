@@ -6,22 +6,13 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import android.view.WindowManager
-import io.flutter.FlutterInjector
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
-import io.flutter.embedding.engine.dart.DartExecutor
 import io.flutter.embedding.engine.FlutterEngineCache
 import io.flutter.plugin.common.MethodChannel
-import java.util.Collections
-import java.util.WeakHashMap
 
 class MainActivity : FlutterActivity() {
     private var notificationPermissionResult: MethodChannel.Result? = null
-
-    // `provideFlutterEngine` may be called again when the Activity is recreated.
-    // Track started engines by identity so the Dart entrypoint is executed once
-    // per engine, never once per Activity attachment.
-    private val entrypointLock = ENGINE_ENTRYPOINT_LOCK
 
     // Keep the FlutterEngine alive while the Activity is detached. The native
     // foreground service keeps the process important, so an active scan can
@@ -147,59 +138,11 @@ class MainActivity : FlutterActivity() {
             }
         }
 
-        // A host-provided FlutterEngine does NOT execute Dart automatically.
-        // Start the Activity-selected entrypoint only after native channels and
-        // the initial route are ready, so Dart startup cannot race channel setup.
-        ensureDartEntrypointStarted(flutterEngine)
-    }
-
-    private fun ensureDartEntrypointStarted(engine: FlutterEngine) {
-        synchronized(entrypointLock) {
-            if (startedEngines.contains(engine)) return
-
-            // A cached engine can also have been started by an application-level
-            // pre-warm path. Record that state instead of executing main twice.
-            if (engine.dartExecutor.isExecutingDart) {
-                startedEngines.add(engine)
-                return
-            }
-
-            try {
-                // FlutterActivity normally sends the initial route immediately
-                // before starting Dart. Because this Activity owns the start of
-                // a host-provided engine, do that explicitly here as well.
-                val initialRoute = getInitialRoute()
-                    ?: (if (shouldHandleDeeplinking()) intent?.data?.toString() else null)
-                    ?: "/"
-                engine.navigationChannel.setInitialRoute(initialRoute)
-
-                val appBundlePath = getAppBundlePath().takeIf { it.isNotBlank() }
-                    ?: FlutterInjector.instance().flutterLoader().findAppBundlePath()
-                val entrypointLibraryUri = getDartEntrypointLibraryUri()
-                val entrypoint = if (entrypointLibraryUri.isNullOrBlank()) {
-                    DartExecutor.DartEntrypoint(
-                        appBundlePath,
-                        getDartEntrypointFunctionName()
-                    )
-                } else {
-                    DartExecutor.DartEntrypoint(
-                        appBundlePath,
-                        entrypointLibraryUri,
-                        getDartEntrypointFunctionName()
-                    )
-                }
-
-                engine.dartExecutor.executeDartEntrypoint(
-                    entrypoint,
-                    getDartEntrypointArgs()
-                )
-                startedEngines.add(engine)
-            } catch (error: RuntimeException) {
-                FlutterEngineCache.getInstance().remove(ENGINE_CACHE_ID)
-                engine.destroy()
-                throw error
-            }
-        }
+        // Do not start Dart manually here. FlutterActivity's lifecycle delegate
+        // starts a non-running host-provided engine from onStart(), after the
+        // Activity is attached and the native MethodChannel is configured. The
+        // delegate also handles the nullable default app-bundle path and initial
+        // route consistently with the Flutter embedding implementation.
     }
 
     private fun requestNotificationPermission(result: MethodChannel.Result) {
@@ -244,9 +187,5 @@ class MainActivity : FlutterActivity() {
     companion object {
         private const val NOTIFICATION_PERMISSION_REQUEST_CODE = 9045
         private const val ENGINE_CACHE_ID = "no_secret_shared_flutter_engine"
-        private val ENGINE_ENTRYPOINT_LOCK = Any()
-        private val startedEngines = Collections.newSetFromMap(
-            WeakHashMap<FlutterEngine, Boolean>()
-        )
     }
 }

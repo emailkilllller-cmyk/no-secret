@@ -77,6 +77,6 @@ remaining limitations. This stage is experimental and is not approved for real f
 See `README_STAGE8_MANUAL_FOLDER_BALANCE_SCAN.md` for the folder-selection workflow, persisted progress, and four-phrases-per-minute pacing.
 
 - Stage 9 source update: `README_STAGE9_20_ASSETS_PROGRESS.md` (20-asset registry, EVM-token checks, database identity v5, and conservative adaptive provider pacing; remaining networks are explicitly pending).
-- Stage 9.2 corrective update: `README_STAGE9_2_CORRECTIONS.md` (one-time FlutterEngine/Dart startup, database schema v6 scan-plan cursor reconciliation, idempotent saved-result resume behavior, lifecycle/notification contract checks, and compileSdk 35+ host validation).
+- Stage 9.2 corrective update: `README_STAGE9_2_CORRECTIONS.md` (FlutterActivity-managed Dart startup with a cached FlutterEngine, database schema v6 scan-plan cursor reconciliation, idempotent saved-result resume behavior, lifecycle/notification contract checks, and compileSdk 35+ host validation).
 
 - Stage 9.2.1 corrective update: `README_STAGE9_2_1_CORRECTIONS.md` (persistent provider pacing/403 state, Bitcoin confirmed vs. mempool split, schema v7, and canonical derivation-profile migration).
